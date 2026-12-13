@@ -33,6 +33,20 @@ void PLRootListInjectTweakSection(void);
 // same pass as the tap, while the runloop observer only sees the selection afterwards.
 UIViewController *PLRootListPaneForCurrentSelection(void);
 
+// The pane for one of our rows, by the title that row carries, or nil if no entry has that title.
+//
+// Used where the selection no longer names the row but the pane is still on the stack: a host on
+// top of PreferenceLoader opens the same pane through its own table, and a rebuild that arrives
+// after a row inside the pane is tapped reads a selection that now names that row.
+UIViewController *PLRootListPaneForTitle(NSString *title);
+
+// Whether one of our root-list rows carries this title. Read-only; never builds a pane.
+//
+// The navigation hooks use it to recognise a pane that is on the stack without the model's
+// selection: a host on top of PreferenceLoader opens the same pages through its own table, and the
+// page it opens keeps the row's title.
+BOOL PLRootListHasEntryTitled(NSString *title);
+
 // Whether this is a pane the tweak built. Lets the navigation hooks tell Settings' own
 // housekeeping apart from the user leaving a pane.
 BOOL PLRootListIsFilledContainer(UIViewController *controller);

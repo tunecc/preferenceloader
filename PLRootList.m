@@ -1362,6 +1362,18 @@ UIViewController *PLRootListPaneForCurrentSelection(void) {
     NSString *title = PLSelectedTweakTitle(&ctx);
     if (!title) return nil;
 
+    return PLRootListPaneForTitle(title);
+}
+
+// The pane for one of our rows, by the title that row carries.
+//
+// The selection is only one way to name the row. A host built on top of PreferenceLoader --
+// SettingsNest opens the same pane through its own table -- and any rebuild that arrives after a
+// row inside the pane was tapped both leave the selection naming something else, while the pane
+// itself is still on the stack under its own title. The navigation hooks ask for it by title then.
+UIViewController *PLRootListPaneForTitle(NSString *title) {
+    if (!title) return nil;
+
     UIViewController *pane = PLPaneCache()[title];
     if (!pane) {
         NSDictionary *record = PLEntriesByTitle()[title];
@@ -1379,6 +1391,13 @@ UIViewController *PLRootListPaneForCurrentSelection(void) {
         PLRootLog(@"[open] built the pane for %@", title);
     }
     return pane;
+}
+
+BOOL PLRootListHasEntryTitled(NSString *title) {
+    if (!title.length) return NO;
+    // Fills the table on first use; read once per launch, so this costs a branch after that.
+    PLTweakTitles();
+    return PLEntriesByTitle()[title] != nil;
 }
 
 // Defined below, with the rest of the selection reading.

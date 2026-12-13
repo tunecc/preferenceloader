@@ -14,13 +14,6 @@
 
 #import "PLRootList.h"
 
-static NSString *PLTraceStack(UINavigationController *navigation) {
-	NSMutableArray<NSString *> *names = [NSMutableArray array];
-	for (UIViewController *controller in navigation.viewControllers) {
-		[names addObject:NSStringFromClass(controller.class)];
-	}
-	return [names componentsJoinedByString:@" > "];
-}
 
 // --- scroll position watch ----------------------------------------------------------------
 //
@@ -49,19 +42,10 @@ static void PLWatchScrollOffset(void) {
 
 %group Trace
 
-%hook UINavigationController
-
-- (void)setViewControllers:(NSArray *)controllers animated:(BOOL)animated {
-	NSMutableArray<NSString *> *names = [NSMutableArray array];
-	for (UIViewController *controller in controllers) {
-		[names addObject:NSStringFromClass(controller.class)];
-	}
-	PLRootListNote([NSString stringWithFormat:@"[nav] setViewControllers [%@] -> [%@]",
-	                PLTraceStack(self), [names componentsJoinedByString:@" > "]]);
-	%orig;
-}
-
-%end
+// The set of view controllers is logged by the navigation hook in Tweak.xm itself, where it can
+// report the array it actually forwards as well as the one it received. A second hook here would
+// wrap that one and print the same call twice, with one of the two printing a stack that is
+// already mid-rebuild -- which reads as an out-of-order stack that never existed.
 
 %end
 
