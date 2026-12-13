@@ -51,6 +51,10 @@ uint32_t PLSwiftEnumCaseCount(const void *metadata);
 // more than its tag; one with a payload would need that payload built as well.
 BOOL PLSwiftEnumCaseHasPayload(const void *metadata, uint32_t tag);
 
+// The mangled name of the type a case carries, or NULL for an empty case. Diagnostic only: it is
+// how a payload case is checked to carry a String before its bytes are read as one.
+const char *PLSwiftEnumCasePayloadTypeName(const void *metadata, uint32_t tag);
+
 // The tag of the case with this name, or UINT32_MAX if the enum has no such case.
 //
 // Tags are positions in the case list and Apple reorders that list between releases:

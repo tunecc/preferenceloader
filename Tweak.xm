@@ -1187,14 +1187,163 @@ static void PLHookFallbackClass(NSString *className) {
 	return nil;
 }
 
+// SwiftUI drops the whole path through these when it cannot resolve one of its elements, so the
+// page is gone without any of the hooks above seeing it. Our rows are such an element: their
+// identifier carries a string rather than a device, so Settings cannot map it when a root list
+// update makes it re-resolve the path -- headphones connecting is the update users hit -- and
+// the whole stack above the root list is popped. That call comes from Settings, not from the
+// user: leaving a pane goes through the back button or the swipe, which pop one controller at a
+// time. A pop that would take the pane off the stack is therefore refused, the way
+// -popViewControllerAnimated: refuses the housekeeping pop that follows a push.
+//
+// A pane at the root of its own stack (the split view's detail column) is unaffected: popping to
+// it keeps it, so the index test below lets the pop through.
+static BOOL PLPopWouldDropPane(UINavigationController *navigation, UIViewController *target) {
+	UIViewController *pane = PLPaneOnStack(navigation);
+	if (!pane) return NO;
+	NSArray<UIViewController *> *stack = navigation.viewControllers;
+	NSUInteger paneIndex = [stack indexOfObject:pane];
+	if (paneIndex == NSNotFound) return NO;
+	// The pop keeps its target and everything below it. The pane survives when it sits at or
+	// below the target; anything above the target is removed with the pop.
+	NSUInteger targetIndex = target ? [stack indexOfObject:target] : NSNotFound;
+	if (targetIndex != NSNotFound && targetIndex >= paneIndex) return NO;
+	UIGestureRecognizerState state = navigation.interactivePopGestureRecognizer.state;
+	if (gPLUserAskedToPop ||
+	    state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged) {
+		return NO;
+	}
+	return YES;
+}
+
+- (NSArray<UIViewController *> *)popToRootViewControllerAnimated:(BOOL)animated {
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[nav] popToRoot (animated %d) from [%@]",
+	                animated, PLDescribeStack(self)]);
+#endif
+	if (PLPopWouldDropPane(self, self.viewControllers.firstObject)) {
+		PLRootListNote(@"[nav] refused to drop the path to the root while a pane is open");
+		PLRootListHoldRootScroll();
+		return @[];
+	}
+	NSArray<UIViewController *> *popped = %orig;
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[nav] after popToRoot: [%@]", PLDescribeStack(self)]);
+#endif
+	return popped;
+}
+
+- (NSArray<UIViewController *> *)popToViewController:(UIViewController *)viewController animated:(BOOL)animated {
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[nav] popToViewController %@/%p (animated %d) from [%@]",
+	                NSStringFromClass(viewController.class), viewController, animated,
+	                PLDescribeStack(self)]);
+#endif
+	if (PLPopWouldDropPane(self, viewController)) {
+		PLRootListNote([NSString stringWithFormat:
+		                @"[nav] refused to pop to %@/%p while a pane is open",
+		                NSStringFromClass(viewController.class), viewController]);
+		PLRootListHoldRootScroll();
+		return @[];
+	}
+	NSArray<UIViewController *> *popped = %orig;
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[nav] after popToViewController: [%@]", PLDescribeStack(self)]);
+#endif
+	return popped;
+}
+
+// A navigation controller that appears without any of the calls above is a new stack, not a
+// rebuilt one -- the shape a scene rebuilt from scratch takes.
+- (void)viewDidAppear:(BOOL)animated {
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[nav] appeared [%@]", PLDescribeStack(self)]);
+#endif
+	%orig;
+}
+
+%end
+
+// Logos registers hooks ahead of the preprocessor, so the hook itself cannot sit under #if
+// DEBUG: the body is compiled out instead, and the registration stays harmless in release.
+%hook UIWindow
+
+- (void)setRootViewController:(UIViewController *)rootViewController {
+#if DEBUG
+	UIViewController *previous = self.rootViewController;
+	%orig;
+	PLRootListNote([NSString stringWithFormat:@"[nav] window %p root %@/%p -> %@/%p",
+	                self, NSStringFromClass(previous.class), previous,
+	                NSStringFromClass(rootViewController.class), rootViewController]);
+#else
+	%orig;
+#endif
+}
+
 %end
 
 %end
 /* }}} */
 
+#if DEBUG
+// Which navigation-related methods SwiftUI's hosting controllers override themselves. A call that
+// lands on a subclass override never reaches the UINavigationController hooks below, so this is
+// how a pop or a stack reset that bypasses them is identified.
+static void PLDumpNavigationStackOverrides(void) {
+	int count = objc_getClassList(NULL, 0);
+	if (count <= 0) return;
+	Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)count);
+	if (!classes) return;
+	count = objc_getClassList(classes, count);
+	NSUInteger matched = 0;
+	NSUInteger named = 0;
+	for (int i = 0; i < count; i++) {
+		Class cls = classes[i];
+		BOOL isNavigation = NO;
+		for (Class parent = class_getSuperclass(cls); parent; parent = class_getSuperclass(parent)) {
+			if (parent == [UINavigationController class]) { isNavigation = YES; break; }
+		}
+		const char *name = class_getName(cls);
+		if (strstr(name, "NavigationStack")) {
+			named++;
+			Class parent = class_getSuperclass(cls);
+			PLRootListNote([NSString stringWithFormat:@"[navdump] %s isa %s",
+			                name, parent ? class_getName(parent) : "(none)"]);
+		}
+		if (!isNavigation || !strstr(name, "NavigationStackHostingController")) continue;
+		matched++;
+
+		unsigned int methodCount = 0;
+		Method *methods = class_copyMethodList(cls, &methodCount);
+		NSMutableArray<NSString *> *names = [NSMutableArray array];
+		for (unsigned int j = 0; methods && j < methodCount; j++) {
+			const char *selector = sel_getName(method_getName(methods[j]));
+			if (!strstr(selector, "op") && !strstr(selector, "iew") && !strstr(selector, "ath") &&
+			    !strstr(selector, "tack") && !strstr(selector, "eset")) continue;
+			[names addObject:@(selector)];
+		}
+		if (methods) free(methods);
+		PLRootListNote([NSString stringWithFormat:@"[navdump] %s overrides [%@]",
+		                name, [names componentsJoinedByString:@", "]]);
+	}
+	free(classes);
+	PLRootListNote([NSString stringWithFormat:@"[navdump] %lu NavigationStackHostingController class(es), %lu named NavigationStack, %d scanned",
+	                (unsigned long)matched, (unsigned long)named, count]);
+}
+#endif
+
 %ctor {
 	PLCrashLogInstall();
 	PLRootListNote([NSString stringWithFormat:@"ctor in %@", NSBundle.mainBundle.bundleIdentifier]);
+#if DEBUG
+	{
+		NSString *probePath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"plnav.log"];
+		NSError *probeError = nil;
+		BOOL probeOK = [@"probe\n" writeToFile:probePath atomically:NO
+		                              encoding:NSUTF8StringEncoding error:&probeError];
+		PLLog(@"[note] note file %@ (write %d, error %@)", probePath, probeOK, probeError);
+	}
+#endif
 
 	// Only the two real root list controllers. Upstream also falls back to PSGGeneralController,
 	// which on iOS 18 and later is every launch, and puts the entries inside General; the root
@@ -1219,6 +1368,18 @@ static void PLHookFallbackClass(NSString *className) {
 		%init(Navigation);
 		PLReopenRefusalWindowOnForeground();
 		PLRootListNote(@"root list injector installed");
+#if DEBUG
+		// SwiftUI registers its hosting controller specialisations when it first builds one, so
+		// the dump is taken a few moments after launch rather than here, and again later in case
+		// the first one ran before the class existed.
+		for (NSNumber *delay in @[@3.0, @9.0]) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+			                             (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+			               dispatch_get_main_queue(), ^{
+				PLDumpNavigationStackOverrides();
+			});
+		}
+#endif
 	}
 
 	_Firmware_lt_60 = kCFCoreFoundationVersionNumber < 793.00;

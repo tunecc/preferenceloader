@@ -194,6 +194,24 @@ static BOOL PLResolve(PLRootContext *ctx) {
 #if DEBUG
 void PLRootListNote(NSString *message) {
     PLRootLog(@"[note] %@", message);
+
+    // The syslog stream can be lost exactly when the device changes state (locks, accessories
+    // connect), which is when these notes matter. A file in the process's own temporary
+    // directory keeps them retrievable after the fact.
+    static dispatch_queue_t noteQueue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        noteQueue = dispatch_queue_create("com.tune.preferenceloader.note", DISPATCH_QUEUE_SERIAL);
+    });
+    NSString *line = [NSString stringWithFormat:@"%.6f %@\n",
+                      [NSDate date].timeIntervalSince1970, message];
+    dispatch_async(noteQueue, ^{
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"plnav.log"];
+        FILE *fp = fopen(path.fileSystemRepresentation, "a");
+        if (!fp) return;
+        fputs(line.UTF8String, fp);
+        fclose(fp);
+    });
 }
 #endif
 
@@ -204,17 +222,14 @@ void PLRootListNote(NSString *message) {
 // cases. SwiftUI needs those identities to tell the rows apart.
 static const char *const kPLIdentifierCarrierCase = "connectedHeadphone";
 
-// PrimarySettingsListSectionIdentifier.connectedHeadphones, an ordinary section that is absent
-// unless headphones are paired. The section needs an identity of its own: a copy that kept the
-// template's would be a duplicate, and SwiftUI reuses the existing view for a duplicate identity
-// instead of building the new one. One identity is enough for a section, so spending an empty
-// case costs nothing; the cases that carry a String are "NoGroup" variants with a different
-// layout.
+// The injected section needs an identity of its own: a copy that kept the template's would be a
+// duplicate, and SwiftUI reuses the existing view for a duplicate identity instead of building
+// the new one. What it must not use is PrimarySettingsListSectionIdentifier.connectedHeadphones,
+// the template's own case: Settings takes that case the moment headphones connect, so the copy
+// would have to move off it exactly then. See PLSectionIdentityTag.
 //
-// The preferred identity rather than a guaranteed one: while headphones are connected Settings
-// has a section of its own under this case, and the injected copy would be the duplicate.
-// PLSectionIdentityTag falls back to another unused empty case whenever it is taken.
-static const char *const kPLSectionIdentityCase = "connectedHeadphones";
+// One identity is enough for a section, so spending an empty case costs nothing; the cases that
+// carry a String are "NoGroup" variants with a different layout.
 
 // Where PreferenceLoader keeps its entries, resolved at runtime rather than written down.
 //
@@ -687,29 +702,102 @@ static BOOL PLSectionTagInUse(PLRootContext *ctx, uint32_t tag) {
     return NO;
 }
 
+#if DEBUG
+// Every case of an enum, with whether it carries a payload. Logged once per launch so the
+// identity and carrier cases this release offers can be read off the running system rather than
+// guessed from a neighbouring one.
+static void PLRootListLogEnumCases(const char *label, const void *metadata) {
+    if (!metadata) {
+        PLRootLog(@"[meta] %s: not resolved", label);
+        return;
+    }
+    uint32_t count = PLSwiftEnumCaseCount(metadata);
+    NSMutableArray<NSString *> *cases = [NSMutableArray array];
+    for (uint32_t tag = 0; tag < count; tag++) {
+        const char *name = PLSwiftEnumCaseName(metadata, tag);
+        const char *payload = PLSwiftEnumCaseHasPayload(metadata, tag)
+            ? PLSwiftEnumCasePayloadTypeName(metadata, tag) : NULL;
+        [cases addObject:[NSString stringWithFormat:@"%u:%s%@", tag, name ?: "?",
+                          payload ? [NSString stringWithFormat:@"(%s)", payload] : @""]];
+    }
+    PLRootLog(@"[meta] %s has %u case(s): %@", label, count,
+              [cases componentsJoinedByString:@" "]);
+}
+
+// The identities Apple's snapshot carries this turn. An accessory section entering or leaving the
+// list shows up here, next to the identity the injected section is given.
+static void PLRootListLogSectionIdentities(PLRootContext *ctx) {
+    NSMutableArray<NSString *> *sections = [NSMutableArray array];
+    for (NSInteger i = 0; i < ctx->sectionCount; i++) {
+        const void *section = PLSwiftArrayElement(ctx->snapshot, i, ctx->sectionStride);
+        if (!section) continue;
+        const void *items = (const uint8_t *)section + ctx->sectionItems;
+        const char *name = PLSectionIdentityName(ctx, section);
+        [sections addObject:[NSString stringWithFormat:@"%td:%s/%td", i, name ?: "?",
+                             PLSwiftArrayCount(items)]];
+    }
+    PLRootLog(@"[injector] section identities [%@]", [sections componentsJoinedByString:@" "]);
+}
+#endif
+
+// Empty cases Apple's root list does not normally use, in the order the identity settles on one.
+// A section appearing under one of these names a device state (supervision, remote management,
+// follow-ups), not something that comes and goes while Settings is being used.
+static const char *const kPLSectionIdentityCases[] = {
+    "supervisedDevice",
+    "remoteControlDevice",
+    "securityDevice",
+    "appleServicesFollowUps",
+    "deviceFollowUps",
+    "newDeviceOutreachFollowUps",
+    "unauthorizedFollowUps",
+};
+
+// The identity the injected section settled on, kept for the life of the process.
+static uint32_t gPLSectionIdentityTag = UINT32_MAX;
+
 // The identity for the injected section: an empty case of the identifier enum that no section in
 // this snapshot is using.
 //
-// The preferred case first; otherwise the search runs from the last case down, since a case
-// Apple appended late is the least likely to name a section that is in the list. A case with a
-// payload is no use: it would have to be built, and the identifier is only ever read as an
-// identity here.
+// Settled once and kept. SwiftUI keys its navigation state by section identity: while a page in
+// one of our panes is open, changing the identity of the section it was pushed from makes SwiftUI
+// dismantle the destination controller and drop the user back on the root list. The identity
+// therefore cannot follow whatever happens to be free -- connectedHeadphones, the template's own
+// case, is taken by Settings' section the moment headphones connect, and re-choosing there is
+// precisely the transition that tears the stack down. A case from the list above is used instead,
+// and only replaced when another section starts using it.
 //
-// Recomputed on every rebuild rather than settled once, so connecting or disconnecting an
-// accessory mid-launch simply picks whatever is free at that moment.
+// A case with a payload is no use: it would have to be built, and the identifier is only ever
+// read as an identity here.
 static uint32_t PLSectionIdentityTag(PLRootContext *ctx) {
     if (ctx->sectionID < 0 || !ctx->sectionIDMeta) return UINT32_MAX;
 
-    uint32_t preferred = PLSwiftEnumTagNamed(ctx->sectionIDMeta, kPLSectionIdentityCase);
-    if (preferred != UINT32_MAX && !PLSectionTagInUse(ctx, preferred)) return preferred;
+    // The settled case, for as long as this snapshot does not put another section on it.
+    if (gPLSectionIdentityTag != UINT32_MAX && !PLSectionTagInUse(ctx, gPLSectionIdentityTag)) {
+        return gPLSectionIdentityTag;
+    }
 
+    for (size_t i = 0; i < sizeof(kPLSectionIdentityCases) / sizeof(kPLSectionIdentityCases[0]); i++) {
+        uint32_t tag = PLSwiftEnumTagNamed(ctx->sectionIDMeta, kPLSectionIdentityCases[i]);
+        if (tag == UINT32_MAX) continue;
+        if (PLSwiftEnumCaseHasPayload(ctx->sectionIDMeta, tag)) continue;
+        if (PLSectionTagInUse(ctx, tag)) continue;
+        PLRootLog(@"[inject] section identity settled on %s (tag %u)",
+                  kPLSectionIdentityCases[i], tag);
+        gPLSectionIdentityTag = tag;
+        return tag;
+    }
+
+    // Every case from the list is in use; take any other empty one, last to first, and keep it.
     for (uint32_t tag = PLSwiftEnumCaseCount(ctx->sectionIDMeta); tag-- > 0;) {
         if (PLSwiftEnumCaseHasPayload(ctx->sectionIDMeta, tag)) continue;
         if (PLSectionTagInUse(ctx, tag)) continue;
-        PLRootLog(@"[inject] %s is taken; falling back to %s",
-                  kPLSectionIdentityCase, PLSwiftEnumCaseName(ctx->sectionIDMeta, tag) ?: "?");
+        PLRootLog(@"[inject] no preferred identity is free; falling back to %s (tag %u)",
+                  PLSwiftEnumCaseName(ctx->sectionIDMeta, tag) ?: "?", tag);
+        gPLSectionIdentityTag = tag;
         return tag;
     }
+    gPLSectionIdentityTag = UINT32_MAX;
     return UINT32_MAX;
 }
 
@@ -1177,6 +1265,17 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
     if (!storage || (storage == gPLInjectedInto && ctx.sectionCount == gPLInjectedCount)) return;
 
     PLRootLog(@"[injector] new snapshot %p with %td sections", storage, ctx.sectionCount);
+#if DEBUG
+    {
+        static dispatch_once_t onceCases;
+        dispatch_once(&onceCases, ^{
+            PLRootListLogEnumCases("section identifiers", ctx.sectionIDMeta);
+            PLRootListLogEnumCases("item identifiers", ctx.itemIDMeta);
+            PLRootListLogEnumCases("item view types", ctx.viewTypeMeta);
+        });
+        PLRootListLogSectionIdentities(&ctx);
+    }
+#endif
     PLRootListInjectTweakSection();
 
     // Read back afterwards rather than remembered from before: when the array has to be grown, the

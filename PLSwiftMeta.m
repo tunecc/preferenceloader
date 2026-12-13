@@ -318,6 +318,13 @@ BOOL PLSwiftEnumCaseHasPayload(const void *metadata, uint32_t tag) {
     return record && *(const int32_t *)(record + kPLFieldRecordType) != 0;
 }
 
+const char *PLSwiftEnumCasePayloadTypeName(const void *metadata, uint32_t tag) {
+    const uint8_t *record = PLRecord(metadata, tag);
+    if (!record) return NULL;
+    const uint8_t *slot = record + kPLFieldRecordType;
+    return PLRelative(slot, *(const int32_t *)slot, NO);
+}
+
 uint32_t PLSwiftEnumTagNamed(const void *metadata, const char *caseName) {
     if (!caseName) return UINT32_MAX;
     uint32_t count = PLSwiftEnumCaseCount(metadata);
