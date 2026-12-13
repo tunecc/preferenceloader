@@ -9,13 +9,54 @@ build used on the maintainer's device.
 | | |
 |---|---|
 | Package | `preferenceloader` |
-| Version | `2.3.3-12` (upstream 2.3.3 + the fixes below) |
+| Version | `2.3.3-13` (upstream 2.3.3 + the fixes below) |
 | Schemes | rootless, roothide, rootful |
 | License | LGPL-3.0 (see `LICENSE`) |
 
 ---
 
 ## What this fork adds
+
+### 2.3.3-13 — keep an open tweak page when an accessory connects
+
+Commit: *Keep the open plugin page when the accessory list refreshes* (`db24045`)
+
+**Symptom.** On iOS 18, while any tweak page is open — including a deeper page inside the panel,
+such as NiceBarX → Net Speed Settings — connecting or disconnecting a Bluetooth headphone sends
+Settings back to the root list. Every tweak page behaves the same. The process stays alive: no
+crash, no watchdog, no respring.
+
+**Cause.** Settings rebuilds the SwiftUI root list when an accessory appears or disappears. Our
+injected row's identifier is `connectedHeadphone("PLTweak:<label>")` — a string carried inside a
+case meant for a real device. The rebuild re-resolves the detail path, cannot map that identifier
+back to a connected device (`Could not find connected headphone item for identifier`), and drops
+the whole detail stack through `-[UINavigationController popToViewController:animated:]`. That is
+not the one-step back the user makes; it removes every page above the root list at once.
+
+A second, related instability: the injected section's identity used to be chosen again on each
+rebuild. `connectedHeadphones` is the template's own case, and Settings takes it for its accessory
+section the moment headphones connect, so the injected copy moved to another free case (tag 10)
+and could move back later. SwiftUI keys navigation state by section identity, so that flip alone
+can dismantle the open destination.
+
+**Fix.**
+
+- `PLRootList.m`: `PLSectionIdentityTag` now picks one payload-free, unused section-identifier
+  case on first use — preferring `supervisedDevice` — and keeps it for the life of the process.
+  It is revalidated against each snapshot and only replaced if another section starts using it.
+- `Tweak.xm`: `PLPopWouldDropPane` plus hooks on `popToRootViewControllerAnimated:` and
+  `popToViewController:animated:`. A stack-wide pop that would remove an open tweak pane is
+  refused unless the user initiated it (the back button sets `gPLUserAskedToPop`; the swipe is
+  recognised through the interactive pop gesture state). Single-step pops, the back button, the
+  swipe, and background/foreground transitions are unchanged.
+
+**Verified on** iOS 18.4, iPhone SE2, roothide, release 2.3.3-13 (connect/disconnect evidence
+captured with the DEBUG build of the same source): an open Net Speed Settings page stays when
+headphones connect (`refused to pop ... while a pane is open`), an open Time Settings page stays
+when they disconnect (`refused to drop the filled pane`), the same holds on Hello KeyboardPort,
+the page survives Home/return, and back navigation still walks down through the panel, the tweak
+list and the root page. The injected section keeps `supervisedDevice (tag 2)` throughout; the root
+page has a single accessory group. `FINALPACKAGE=1` builds contain none of the debug logging.
 
 ### 2.3.3-12 — keep the open-page animation inside a tweak panel
 
@@ -107,7 +148,7 @@ The release artifact is `packages/preferenceloader_<version>_iphoneos-<arch>.deb
 
 ```sh
 # install (device or SSH)
-dpkg -i preferenceloader_2.3.3-12_iphoneos-arm64e.deb
+dpkg -i preferenceloader_2.3.3-13_iphoneos-arm64e.deb
 killall -9 Preferences
 
 # roll back to the upstream build
@@ -116,6 +157,53 @@ dpkg -i preferenceloader_2.3.3_iphoneos-arm64e.deb
 
 The package is a drop-in replacement for PreferenceLoader: no companion tweak changes are needed,
 and `SettingsNest` 0.1.4 keeps working unchanged against it.
+
+## Maintaining the iOS 18 navigation fix
+
+Three invariants keep the detail column alive. Break one and the old symptoms come back.
+
+1. **The injected section identity is fixed per process.** It must be chosen before the first
+   frame, be payload-free, and not move while a pane is open. It may only be replaced when another
+   section in the same snapshot starts using it.
+2. **A stack-wide pop is refused only when it would drop an open tweak pane and the user did not
+   ask for it.** Do not block single-step pops, the back button or the swipe.
+3. **A refused pop does not release the pane.** Some tweaks do not survive their own teardown;
+   panes are kept for the life of the process.
+
+### Where the behaviour lives
+
+| Area | Code |
+|---|---|
+| Section identity | `PLRootList.m`: `kPLSectionIdentityCases`, `gPLSectionIdentityTag`, `PLSectionIdentityTag` |
+| Template / placement | `PLRootList.m`: `PLTemplateSection`, `PLSectionInsertIndex`, `PLSectionTagInUse` |
+| Pop guard | `Tweak.xm`: `PLPopWouldDropPane`, hooks on `popToRootViewControllerAnimated:` and `popToViewController:animated:` |
+| User intent | `Tweak.xm`: `gPLUserAskedToPop` (set by `navigationBar:shouldPopItem:`), interactive pop gesture state, `kPLRefusalWindow` for the housekeeping pop after a push |
+| Debug logs | `PLRootList.m`: `PLRootListNote` (DEBUG only) writes to syslog and to `plnav.log` in the process's temporary directory; `PLNavigationTrace.xm` is DEBUG-only |
+
+### Adapting to a new iOS release
+
+1. Re-dump `PrimarySettingsListSectionIdentifier` (`PLSwiftEnumCaseCount`, `PLSwiftEnumCaseName`,
+   `PLSwiftEnumTagNamed`, `PLSwiftEnumCaseHasPayload`). Case order and tags move between releases;
+   never hardcode a tag. Confirm the preferred empty cases still exist and still have no payload.
+2. Confirm the row carrier case is still `connectedHeadphone` and that SettingsNest can still find
+   rows by the `PLTweak:` prefix. Changing the carrier case breaks the organizer's lookup.
+3. Connect an accessory while a tweak deep page is open and read the syslog. The failure signature
+   is `Could not find connected headphone item for identifier` followed by a `popToViewController`
+   call whose target is the root list hosting controller.
+4. Check which pop selectors Settings now uses. Hook only the calls that actually drop the stack;
+   a one-step `popViewControllerAnimated:` should stay untouched.
+5. Re-run the matrix: connected deep page, disconnected deep page, a second tweak, Home and return,
+   step-by-step back to the root page, root-page group count and identity tag.
+6. Reproduce with a DEBUG build first; finish with `FINALPACKAGE=1` and a release smoke test.
+
+### Boundaries
+
+- The guard covers panes that PreferenceLoader opened, not Settings' own pages.
+- It depends on private Swift metadata and on Settings continuing to use `UINavigationController`
+  for the detail column. Both need re-checking on a major iOS update.
+- The section-identity fix uses empty cases of a private enum. If a release removes all of them,
+  `PLSectionIdentityTag` returns `UINT32_MAX` and the injected copy keeps the template identity —
+  the previous degradation path, not a crash.
 
 ## Keeping up with upstream
 
@@ -131,8 +219,8 @@ upstream so the fix can be rebased when upstream changes.
 
 | Path | Purpose |
 |---|---|
-| `Tweak.xm` | Core loader hooks, and the iOS 18 host re-attachment logic |
-| `PLRootList.h/.m` | Root-list injection helpers (section placement, jbroot paths) |
+| `Tweak.xm` | Core loader hooks, iOS 18 host re-attachment, and the stack-pop guard for open panes |
+| `PLRootList.h/.m` | Root-list injection helpers (stable section identity, template selection, placement, jbroot paths) |
 | `PLSwiftMeta.*`, `PLSwiftString.swift`, `PLSwiftToggle.swift` | Swift metadata / string / toggle helpers |
 | `PLHeap.*` | Heap inspection helpers |
 | `PLCrashLog.*` | Crash handlers (DEBUG builds) |
