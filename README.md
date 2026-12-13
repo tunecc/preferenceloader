@@ -1,20 +1,132 @@
-This is a drop-in replacement for Thomas Moore's PreferenceLoader project.
-I personally found this necessary, as there were various things about the existing PreferenceLoader I did not like.
+# PreferenceLoader (tunecc fork)
 
-### Complaints about the Original ###
-* unnecessary hooking
- * <tt>+[NSData initWithContentsOfFile:]</tt>
- * <tt>-[NSBundle pathForResource:ofType:]</tt>
- * <tt>-[PSSpecifier setupIconImageWithPath:]</tt>
-* Due to the way PreferenceLoader was implemented (intercepting the toplevel settings plists as they were read from disk and inserting our data directly into them (!)) it had certain filenames hardcoded, such as Settings-(iPhone|iPod).plist, and wouldn't work for other devices.
-* Due to the broad hooks above, all sorts of things that don't need to be intercepted are. Every resource path calculated from a bundle gets extra checks tacked onto it, and every NSData-read-from-file gets a filename check.
-* Its current lack of compatibility with iPhoneOS 3.2 and the iPad (relies on a removed ivar, and Settings-Wildcat.plist is not processed.)
+A MobileSubstrate-based utility that lets tweaks add entries to the Settings app.
 
-### What this Replacement offers ###
-* source availability
-* error recovery (loading a bad bundle results in a simple "There was an error loading ..." instead of a blank preferences panel)
-* cleaner design
-* iPhoneOS 3.2 and iPad compatibility.
+This repository is the **tunecc** fork of [Yves000/preferenceloader](https://github.com/Yves000/preferenceloader),
+based on upstream **2.3.3**. It carries a local fix for iOS 18 Settings navigation and is the
+build used on the maintainer's device.
 
-### License ###
-PreferenceLoader is made available under the provisions of the GNU Lesser General Public License (LGPL), version 3.
+| | |
+|---|---|
+| Package | `preferenceloader` |
+| Version | `2.3.3-11` (upstream 2.3.3 + the fix below) |
+| Schemes | rootless, roothide, rootful |
+| License | LGPL-3.0 (see `LICENSE`) |
+
+---
+
+## What this fork adds
+
+### 2.3.3-11 — keep tweak pages in the Settings split view on iOS 18
+
+Commit: *Keep tweak pages in the Settings split view on iOS 18* (`10d4175`)
+
+**Symptom.** On iOS 18, open a tweak panel, go a few pages deeper, then press Back twice. Settings
+can end up on `HPSHeadphoneConfigController` — the "These headphones could not be verified as
+genuine Beats" screen — followed by a blank or out-of-place page. The same thing happens on many
+tweak pages, not just one tweak.
+
+**Cause.** The iOS 18 Settings split view hosts a tweak's page inside a SwiftUI container and
+rebuilds that container on the way back. The rebuild can take the live page out of its hosting
+controller (`willMoveToParentViewController:nil`), leaving the detail column empty and its
+navigation items gone. The next row selection then falls back to a stand-in controller; for a
+tweak row that stand-in is `HPSHeadphoneConfigController`.
+
+The earlier 2.3.3 work fixed the root-list side of iOS 18 (the injected section used the system's
+`connectedHeadphones` identity, so SwiftUI rendered a duplicate accessory group). This fix covers
+the detail column, which 2.3.3 did not.
+
+**Fix** (mostly `Tweak.xm`, with small helpers in `PLRootList.m`):
+
+- remember every tweak page together with the host it belongs to;
+- notice when a page that is still needed is removed from a host that is still on screen, and put
+  it back with its navigation item;
+- keep the host view visible while a page is pushed, so the container is not reused while hidden;
+- watch the scroll view and re-attach at a 30 ms cadence before the page can be evicted;
+- identify redundant fallback controller instances and hide them.
+
+**Verified on** iOS 18.4, iPhone SE2, roothide, with Bluetooth accessories connected and
+disconnected: the full reproduction path (tweak list → panel → deeper page → back → back) and a
+second tweak both return to the correct page, the root list keeps a single accessory group, and
+there are no new Preferences crash reports, watchdog terminations, or userspace panics.
+`FINALPACKAGE=1` builds contain none of the debug logging or navigation trace.
+
+---
+
+## Building
+
+Requires [Theos](https://github.com/theos/theos) and a working iOS toolchain. The Makefile supports
+three bootstrap schemes, selected with `SCHEME`:
+
+```sh
+export THEOS=/path/to/theos
+
+make package                       # rootless (default)
+make package SCHEME=roothide       # roothide (what this fork is tested with)
+make package SCHEME=rootful        # rootful
+make package SCHEME=roothide FINALPACKAGE=1   # release: no DEBUG schema, logging, or trace
+```
+
+Notes:
+
+- `PL_PRIVATE_SDK` points at a Theos SDK that still contains
+  `PrivateFrameworks/Preferences.framework` (the current Xcode SDK does not). It defaults to the
+  newest `iPhoneOS1x.sdk` under `$THEOS/sdks`; set it explicitly if that directory is elsewhere:
+  `make package SCHEME=roothide PL_PRIVATE_SDK=/path/to/iPhoneOS16.5.sdk`.
+- `PreferenceLoader` links `libprefs` from the same build. If you build the two targets
+  separately, pass `-L$(THEOS_OBJ_DIR)` / `-undefined dynamic_lookup` as the upstream Makefile
+  comments describe.
+- `PLNavigationTrace.xm` is compiled into DEBUG builds only; it is deliberately absent from
+  release packages.
+
+The release artifact is `packages/preferenceloader_<version>_iphoneos-<arch>.deb`.
+
+## Installing and rolling back
+
+```sh
+# install (device or SSH)
+dpkg -i preferenceloader_2.3.3-11_iphoneos-arm64e.deb
+killall -9 Preferences
+
+# roll back to the upstream build
+dpkg -i preferenceloader_2.3.3_iphoneos-arm64e.deb
+```
+
+The package is a drop-in replacement for PreferenceLoader: no companion tweak changes are needed,
+and `SettingsNest` 0.1.4 keeps working unchanged against it.
+
+## Keeping up with upstream
+
+```sh
+git fetch upstream
+git rebase upstream/master      # or merge, if you prefer
+```
+
+`upstream` is the original repository; `origin` is this fork. Local commits are kept on top of
+upstream so the fix can be rebased when upstream changes.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `Tweak.xm` | Core loader hooks, and the iOS 18 host re-attachment logic |
+| `PLRootList.h/.m` | Root-list injection helpers (section placement, jbroot paths) |
+| `PLSwiftMeta.*`, `PLSwiftString.swift`, `PLSwiftToggle.swift` | Swift metadata / string / toggle helpers |
+| `PLHeap.*` | Heap inspection helpers |
+| `PLCrashLog.*` | Crash handlers (DEBUG builds) |
+| `PLNavigationTrace.xm` | Navigation trace (DEBUG builds only) |
+| `prefs.xm`, `prefs.h` | `libprefs` |
+| `control`, `Makefile` | Packaging |
+
+## Upstream history
+
+> This is a drop-in replacement for Thomas Moore's PreferenceLoader project. The original
+> implementation hooked `+[NSData initWithContentsOfFile:]`, `-[NSBundle pathForResource:ofType:]`
+> and `-[PSSpecifier setupIconImageWithPath:]`, hardcoded root plist filenames, and did not work on
+> iPad / iPhoneOS 3.2. This replacement offers source availability, error recovery, a cleaner
+> design, and iPad compatibility.
+
+## License
+
+PreferenceLoader is made available under the provisions of the GNU Lesser General Public License
+(LGPL), version 3.
