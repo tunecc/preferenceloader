@@ -1122,9 +1122,18 @@ static void PLHookFallbackClass(NSString *className) {
 		}
 	}
 	if (changed) {
-		PLRootListNote([NSString stringWithFormat:@"[nav] forwarding the corrected set without animation: [%@]",
+		// A rebuild that grows the stack is Settings opening a page, not a correction of the
+		// pane sitting in it: SwiftUI re-emits the whole path whenever a page is added, so the
+		// array carries one more entry than the live stack. Forwarding that without animation is
+		// what made pages opened inside a pane appear instantly -- the push was applied as a
+		// non-animated replacement. It is an opening, so it keeps the animation UIKit was asked
+		// for. A rebuild that replaces or removes entries is the back direction, where an
+		// animated replacement leaves an empty screen between the two stacks.
+		BOOL opening = rebuilt.count > self.viewControllers.count;
+		PLRootListNote([NSString stringWithFormat:@"[nav] forwarding the corrected set%@: [%@]",
+		                (opening && animated) ? @" with animation" : @" without animation",
 		                [rebuilt componentsJoinedByString:@" > "]]);
-		%orig(rebuilt, NO);
+		%orig(rebuilt, (opening && animated) ? YES : NO);
 		PLSettleStackSoon(self, pane, rebuilt.firstObject);
 	} else {
 		%orig(controllers, animated);

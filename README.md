@@ -9,13 +9,35 @@ build used on the maintainer's device.
 | | |
 |---|---|
 | Package | `preferenceloader` |
-| Version | `2.3.3-11` (upstream 2.3.3 + the fix below) |
+| Version | `2.3.3-12` (upstream 2.3.3 + the fixes below) |
 | Schemes | rootless, roothide, rootful |
 | License | LGPL-3.0 (see `LICENSE`) |
 
 ---
 
 ## What this fork adds
+
+### 2.3.3-12 — keep the open-page animation inside a tweak panel
+
+**Symptom.** With 2.3.3-11 installed, pages opened *inside* a tweak panel — a subpage of NiceBarX,
+Atria, AppData, and so on — appear instantly instead of sliding in, as if opened without animation.
+The same happens whether or not a Bluetooth accessory is connected.
+
+**Cause.** The 2.3.3-11 fix corrects the navigation stack whenever SwiftUI rebuilds the path, but
+it forwarded every corrected stack with `animated:NO`. SwiftUI re-emits the whole path whenever a
+page is added, so opening a deeper page inside a panel also arrives as a "correction" — one entry
+longer than the live stack. That one was applied without animation, which is what cancelled the
+slide.
+
+**Fix** (`Tweak.xm`, `setViewControllers:animated:`): treat a rebuild that *grows* the stack as an
+opening and keep the animation UIKit asked for; a rebuild that replaces or removes entries is the
+back direction and stays unanimated, as before. The back path is unchanged, so the 2.3.3-11
+navigation fix (no `HPSHeadphoneConfigController` stand-in, no blank page) still holds.
+
+**Verified on** iOS 18.4, iPhone SE2, roothide: entering subpages of NiceBarX, Atria and AppData
+shows the transition frame and the slide-in, and returning through the panel, the tweak list and the
+Settings root is still clean — no stand-in page, no blank screen. `FINALPACKAGE=1` builds contain
+none of the debug logging or navigation trace.
 
 ### 2.3.3-11 — keep tweak pages in the Settings split view on iOS 18
 
@@ -85,7 +107,7 @@ The release artifact is `packages/preferenceloader_<version>_iphoneos-<arch>.deb
 
 ```sh
 # install (device or SSH)
-dpkg -i preferenceloader_2.3.3-11_iphoneos-arm64e.deb
+dpkg -i preferenceloader_2.3.3-12_iphoneos-arm64e.deb
 killall -9 Preferences
 
 # roll back to the upstream build
