@@ -1,11 +1,28 @@
-Package: preferenceloader
+Package: com.tune.preferenceloader
 Name: PreferenceLoader
 Version: 2.3.3-13
 Architecture: iphoneos-arm
-Description: A MobileSubstrate-based utility that allows developers to add entries to the Settings application
-Maintainer: Dhinak G <dhinak@dhinak.net>
+Description: Adds tweak panels to the iOS 18 Settings app
+ A MobileSubstrate-based loader that lets jailbreak tweaks add their own
+ entries to Settings. Drop-in replacement for the original
+ PreferenceLoader; existing tweaks and SettingsNest work unchanged.
+ .
+ This build (tunecc fork 2.3.3-13) fixes iOS 18 Settings navigation:
+ .
+ * Keeps an open tweak page, including deeper pages inside a panel, when
+   a Bluetooth headphone connects or disconnects instead of jumping back
+   to the Settings root list.
+ * Restores the slide-in animation for pages opened inside a panel.
+ * No more HPSHeadphoneConfigController stand-in or blank page when
+   navigating back through a panel.
+ * Uses one stable identity for the injected section, so accessory
+   groups no longer duplicate or move.
+ .
+ Builds for rootful, rootless and roothide. Requires iOS 18 or newer.
+Maintainer: Tune
 Author: Dustin Howett <dustin@howett.net>
 Section: System
-Depends: mobilesubstrate, firmware (>= 15.0)
-Conflicts: preferenceloader-legacy
-Replaces: preferenceloader-legacy
+Depends: mobilesubstrate, firmware (>= 18.0)
+Provides: preferenceloader
+Conflicts: preferenceloader, preferenceloader-legacy
+Replaces: preferenceloader, preferenceloader-legacy

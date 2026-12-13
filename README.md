@@ -8,7 +8,7 @@ build used on the maintainer's device.
 
 | | |
 |---|---|
-| Package | `preferenceloader` |
+| Package | `com.tune.preferenceloader` (provides `preferenceloader`) |
 | Version | `2.3.3-13` (upstream 2.3.3 + the fixes below) |
 | Schemes | rootless, roothide, rootful |
 | License | LGPL-3.0 (see `LICENSE`) |
@@ -184,11 +184,14 @@ dpkg -i PreferenceLoader_2.3.3-13_roothide_arm64e.deb   # or ..._rootless_arm64.
 killall -9 Preferences
 
 # roll back to the upstream build
+dpkg -r com.tune.preferenceloader
 dpkg -i preferenceloader_2.3.3_iphoneos-arm64e.deb
 ```
 
-The package is a drop-in replacement for PreferenceLoader: no companion tweak changes are needed,
-and `SettingsNest` 0.1.4 keeps working unchanged against it.
+The package is a drop-in replacement for PreferenceLoader: it declares `Provides: preferenceloader`
+and `Conflicts`/`Replaces` the original package, so installing it upgrades an existing
+`preferenceloader` installation and dependents (SettingsNest) stay satisfied. No companion tweak
+changes are needed, and `SettingsNest` 0.1.4 keeps working unchanged against it.
 
 ## Maintaining the iOS 18 navigation fix
 

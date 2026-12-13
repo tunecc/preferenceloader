@@ -39,6 +39,12 @@ fi
 export COPYFILE_DISABLE=1
 export THEOS
 
+expected_pkg="$(awk -F': ' '/^Package:/ { print $2; exit }' "$repo_root/control")"
+[[ -n "$expected_pkg" ]] || {
+    echo "error: no Package field in $repo_root/control" >&2
+    exit 1
+}
+
 out="$repo_root/out"
 mkdir -p "$out"
 
@@ -118,7 +124,10 @@ verify_package() {
     pkg="$(dpkg-deb -f "$deb" Package)"
     version="$(dpkg-deb -f "$deb" Version)"
     arch="$(dpkg-deb -f "$deb" Architecture)"
-    [[ "$pkg" == "preferenceloader" ]] || { echo "error: unexpected Package $pkg" >&2; return 1; }
+    [[ "$pkg" == "$expected_pkg" ]] || {
+        echo "error: unexpected Package $pkg (control says $expected_pkg)" >&2
+        return 1
+    }
     [[ "$arch" == "$expected_arch" ]] || {
         echo "error: $deb has Architecture $arch, expected $expected_arch" >&2
         return 1
