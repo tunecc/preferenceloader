@@ -142,13 +142,45 @@ Notes:
 - `PLNavigationTrace.xm` is compiled into DEBUG builds only; it is deliberately absent from
   release packages.
 
-The release artifact is `packages/preferenceloader_<version>_iphoneos-<arch>.deb`.
+A single-scheme build leaves its artifact at `packages/preferenceloader_<version>_iphoneos-<arch>.deb`.
+
+### Release builds (all three schemes)
+
+`scripts/build_packages.sh` produces the full release matrix in one run — one native `make package`
+per scheme, then package-content checks (layout, ownership, modes, compression) before the artifacts
+are copied to `out/`:
+
+```sh
+export THEOS=/path/to/roothide-capable/theos
+scripts/build_packages.sh                 # writes out/, logs to stdout
+```
+
+It expects `$THEOS/vendor/mod/roothide` (roothide Theos) and a private-SDK shim containing
+`PrivateFrameworks/Preferences.framework/Preferences.tbd`; pass it as
+`PL_PRIVATE_SDK=/path/to/pl-sdkshim` (default: `PL_PRIVATE_SDK` from the environment). Each scheme is
+built from a clean tree with `FINALPACKAGE=1`, its own `THEOS_PACKAGE_DIR`, and compression level 6.
+The result:
+
+| Scheme | Artifact | Architecture field | Slices |
+|---|---|---|---|
+| rootful | `out/PreferenceLoader_<version>_rootful_arm.deb` | `iphoneos-arm` | `arm64 arm64e` |
+| rootless | `out/PreferenceLoader_<version>_rootless_arm64.deb` | `iphoneos-arm64` | `arm64 arm64e` |
+| roothide | `out/PreferenceLoader_<version>_roothide_arm64e.deb` | `iphoneos-arm64e` | `arm64e` |
+
+The script refuses to continue on a missing/extra `.deb`, a wrong install root (`var/jb` only in the
+rootless package), any file mode other than 644/755, non-numeric `root:root` ownership, host
+metadata such as `.DS_Store`/`._*`, or a data archive compressed with a dictionary other than 8 MiB.
+It writes `out/BUILD-INFO.txt` with the Theos commit, Xcode/SDK versions and the artifact hashes.
+
+Note: rootful targets iOS 14, where `-[UIViewController contentScrollViewForEdge:]` (iOS 15+) does
+not exist; the call in `Tweak.xm` is guarded with `@available(iOS 15.0, *)` and falls back to a view
+walk. Do not remove the guard or the rootful scheme stops compiling.
 
 ## Installing and rolling back
 
 ```sh
-# install (device or SSH)
-dpkg -i preferenceloader_2.3.3-13_iphoneos-arm64e.deb
+# install (device or SSH); pick the artifact matching your bootstrap
+dpkg -i PreferenceLoader_2.3.3-13_roothide_arm64e.deb   # or ..._rootless_arm64.deb / ..._rootful_arm.deb
 killall -9 Preferences
 
 # roll back to the upstream build
@@ -227,6 +259,7 @@ upstream so the fix can be rebased when upstream changes.
 | `PLNavigationTrace.xm` | Navigation trace (DEBUG builds only) |
 | `prefs.xm`, `prefs.h` | `libprefs` |
 | `control`, `Makefile` | Packaging |
+| `scripts/build_packages.sh` | Release build for all three schemes into `out/` |
 
 ## Upstream history
 

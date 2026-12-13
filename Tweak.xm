@@ -277,7 +277,12 @@ static UIScrollView *PLHostedPageScrollView(UIViewController *host, NSDirectiona
 	}
 	if (![page isViewLoaded]) return nil;
 	if (![page.view isDescendantOfView:host.view]) return nil;
-	UIScrollView *scroll = [page contentScrollViewForEdge:edge];
+	// The rootful scheme deploys to iOS 14, where the edge-aware lookup does not exist yet; the
+	// view walk below covers that case.
+	UIScrollView *scroll = nil;
+	if (@available(iOS 15.0, *)) {
+		scroll = [page contentScrollViewForEdge:edge];
+	}
 	if (scroll) return scroll;
 	return PLFirstScrollViewIn(page.view);
 }
