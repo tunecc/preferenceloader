@@ -1,6 +1,6 @@
 Package: com.tune.preferenceloader
 Name: PreferenceLoader
-Version: 2.3.3-13
+Version: 2.3.3-14
 Architecture: iphoneos-arm
 Description: Adds tweak panels to the iOS 18 Settings app
  A MobileSubstrate-based loader that lets jailbreak tweaks add their own

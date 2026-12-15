@@ -144,9 +144,9 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 	%orig;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		// The earliest point with a model worth watching: the section array is nil at scene
-		// connect and keeps growing as the asynchronous providers report in. Installed without
-		// a delay, because the rebuilds worth catching happen while the scene comes up.
+		// Normally already installed from %ctor. Kept here as a fallback for the case where the
+		// scene delegate class only becomes visible after load; PLRootListInstallInjector is
+		// idempotent.
 		PLRootListInstallInjector();
 	});
 }
@@ -1372,6 +1372,12 @@ static void PLDumpNavigationStackOverrides(void) {
 		%init(RootList);
 		%init(Navigation);
 		PLReopenRefusalWindowOnForeground();
+		// Install at load rather than waiting for sceneDidBecomeActive: the first root-list
+		// snapshot can be published and evaluated before the scene becomes active, and an
+		// injection after that evaluation is not seen by SwiftUI until Settings rebuilds again.
+		// The observer is cheap until the model exists, and sceneDidBecomeActive below stays as
+		// an idempotent fallback.
+		PLRootListInstallInjector();
 		PLRootListNote(@"root list injector installed");
 #if DEBUG
 		// SwiftUI registers its hosting controller specialisations when it first builds one, so

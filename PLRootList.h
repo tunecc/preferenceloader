@@ -25,7 +25,10 @@ void PLRootListInstallInjector(void);
 
 // Appends the section to the current snapshot. Called by the observer. Nothing is written to
 // disk and nothing survives a relaunch of Settings.
-void PLRootListInjectTweakSection(void);
+//
+// Returns YES when the snapshot is finished with (the section was written, or there is nothing to
+// write). Returns NO when the snapshot was not ready yet, so the observer can retry a later one.
+BOOL PLRootListInjectTweakSection(void);
 
 // The pane for the row selected right now, or nil if the selection is not one of ours.
 //

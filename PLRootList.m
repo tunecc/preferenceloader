@@ -28,6 +28,8 @@
 @end
 
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <ptrauth.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -64,6 +66,15 @@ static void PLRootLog(NSString *fmt, ...) {
 #else
 #define PLRootLog(...)
 #endif
+
+// A permanent failure is reported once even in release builds: the root list stays untouched, and
+// this line is the only record of why the tweak went quiet.
+static void PLRootDegradeLog(NSString *reason) {
+    static BOOL logged = NO;
+    if (logged) return;
+    logged = YES;
+    NSLog(@"PreferenceLoader! degraded: %@; root list left untouched", reason);
+}
 
 // Mangled Swift type names, minus the "$s" prefix. The leading digits are identifier lengths,
 // so a rename in a future release makes the lookup fail outright rather than resolve to
@@ -130,6 +141,18 @@ typedef struct {
     __unsafe_unretained id model;
 } PLRootContext;
 
+// The model lives as long as the scene does. Walking the malloc zones is the only way to reach
+// it (see PLHeap.h), and far too expensive to repeat, so the instance is remembered.
+static __unsafe_unretained id PLRootListModel(Class listModel) {
+    static __unsafe_unretained id sModel = nil;
+    if (!sModel) {
+        __unsafe_unretained id instances[8];
+        if (PLHeapFindInstances(listModel, instances, 8) == 0) return nil;
+        sModel = instances[0];
+    }
+    return sModel;
+}
+
 static BOOL PLResolve(PLRootContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 
@@ -169,26 +192,188 @@ static BOOL PLResolve(PLRootContext *ctx) {
     Class listModel = objc_getClass(kPLListModelClass.UTF8String);
     if (!listModel) return NO;
 
-    // Walking the malloc zones is the only way to reach the model (see PLHeap.h), and far too
-    // expensive to repeat, so the instance is remembered. It lives as long as the scene does,
-    // and a stale one simply fails to resolve a snapshot.
-    static __unsafe_unretained id sModel = nil;
-    if (!sModel) {
-        __unsafe_unretained id instances[8];
-        if (PLHeapFindInstances(listModel, instances, 8) == 0) return NO;
-        sModel = instances[0];
-    }
-    __unsafe_unretained id instances[1] = { sModel };
+    __unsafe_unretained id model = PLRootListModel(listModel);
+    if (!model) return NO;
 
     Ivar cached = class_getInstanceVariable(listModel, "_cachedDataModel");
     if (!cached) return NO;
 
     // The snapshot's first stored property is the section array, and the Optional wrapping it
     // rides in that array pointer's spare bits, so a nil snapshot reads as a null buffer.
-    ctx->model = instances[0];
-    ctx->snapshot = (__bridge void *)instances[0] + ivar_getOffset(cached);
+    ctx->model = model;
+    ctx->snapshot = (__bridge void *)model + ivar_getOffset(cached);
     ctx->sectionCount = PLSwiftArrayCount(ctx->snapshot);
     return ctx->sectionCount > 0;
+}
+
+// Calls a Swift method whose self is passed in x20 and whose result is three returned words.
+// C cannot express either half of that ABI, so the call itself is a few instructions of
+// assembly. The caller has to release the returned arrays: the getter returns them retained.
+extern void PLCallSwiftGetter(void *model, void *getter, void **result);
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl _PLCallSwiftGetter\n"
+    "_PLCallSwiftGetter:\n"
+    "  stp x29, x30, [sp, #-0x20]!\n"
+    "  stp x19, x20, [sp, #0x10]\n"
+    "  mov x19, x2\n"
+    "  mov x20, x0\n"
+    "  mov x16, x1\n"
+    "  blr x16\n"
+    "  stp x0, x1, [x19]\n"
+    "  str x2, [x19, #0x10]\n"
+    "  ldp x19, x20, [sp, #0x10]\n"
+    "  ldp x29, x30, [sp], #0x20\n"
+    "  ret\n"
+);
+
+static void PLReleaseSwiftArray(void *array) {
+    if (!array) return;
+    static void (*releaseFn)(void *);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        releaseFn = (void (*)(void *))dlsym(RTLD_DEFAULT, "swift_bridgeObjectRelease");
+    });
+    if (releaseFn) releaseFn(array);
+}
+
+// The getter at the start of the snapshot cache builds the first snapshot lazily, inside the
+// SwiftUI evaluation that reads the model. A runloop observer runs before that evaluation and
+// cannot see the snapshot yet, so it has to ask for the snapshot itself. The getter is a local
+// function with no exported symbol; it is located by the log string it references and the
+// ADRP/ADD pair that addresses that string, then the function prologue before it.
+static const char kPLSnapshotLogString[] =
+    "No cached data model found, requesting new snapshot.";
+
+static BOOL PLInstructionTargetsString(const uint32_t *insns, size_t count, size_t index,
+                                       uintptr_t stringAddress, uintptr_t *target) {
+    uint32_t insn = insns[index];
+    if ((insn & 0x9F000000) != 0x90000000) return NO;   // ADRP
+
+    uint32_t reg = insn & 0x1F;
+    uint64_t immlo = (insn >> 29) & 0x3;
+    uint64_t immhi = (insn >> 5) & 0x7FFFF;
+    int64_t imm = (int64_t)(((immhi << 2) | immlo) << 43) >> 43;
+    uintptr_t page = ((uintptr_t)&insns[index] & ~(uintptr_t)0xFFF) + (uintptr_t)(imm << 12);
+
+    for (size_t j = index + 1; j < count && j <= index + 4; j++) {
+        uint32_t next = insns[j];
+        if ((next & 0xFF800000U) != (0x91U << 24)) continue;   // ADD (immediate), 64-bit
+        uint32_t rn = (next >> 5) & 0x1F;
+        uint32_t rd = next & 0x1F;
+        if (rn != reg || rd != reg) continue;
+        uint64_t offset = (next >> 10) & 0xFFF;
+        if (next & (1U << 22)) offset <<= 12;
+        if (page + offset != stringAddress) continue;
+        if (target) *target = (uintptr_t)&insns[index];
+        return YES;
+    }
+    return NO;
+}
+
+static const void *PLFindCachedDataModelGetter(void) {
+    static const void *getter = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // The image list's first entry is not the app executable in every injected process, so
+        // the app image is identified by its path instead of by index.
+        const struct mach_header_64 *header = NULL;
+        uint32_t imageCount = _dyld_image_count();
+        for (uint32_t i = 0; i < imageCount; i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (!name || !strstr(name, "Preferences.app/Preferences")) continue;
+            header = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            PLRootLog(@"[prime] image %u %s header %p", i, name, header);
+            break;
+        }
+        if (!header || header->magic != MH_MAGIC_64) {
+            PLRootLog(@"[prime] Preferences image not found (%u images)", imageCount);
+            return;
+        }
+
+        uintptr_t textVM = 0, textSize = 0;
+        uintptr_t textSection = 0, textSectionSize = 0;
+        const struct load_command *cmd = (const struct load_command *)(header + 1);
+        for (uint32_t i = 0; i < header->ncmds; i++) {
+            if (cmd->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    textVM = (uintptr_t)seg->vmaddr;
+                    textSize = (uintptr_t)seg->vmsize;
+                    const struct section_64 *sect = (const struct section_64 *)(seg + 1);
+                    for (uint32_t s = 0; s < seg->nsects; s++, sect++) {
+                        if (strcmp(sect->sectname, "__text") == 0) {
+                            textSection = (uintptr_t)sect->addr;
+                            textSectionSize = (uintptr_t)sect->size;
+                        }
+                    }
+                }
+            }
+            cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+        }
+        PLRootLog(@"[prime] text vm %p size %#lx section %p size %#lx",
+                  (void *)textVM, (unsigned long)textSize,
+                  (void *)textSection, (unsigned long)textSectionSize);
+        if (!textVM || !textSize || !textSection || !textSectionSize) return;
+
+        uintptr_t slide = (uintptr_t)header - textVM;
+        const uint8_t *begin = (const uint8_t *)(textVM + slide);
+        const uint8_t *end = begin + textSize;
+        const size_t stringLength = sizeof(kPLSnapshotLogString);
+        uintptr_t stringAddress = 0;
+        for (const uint8_t *p = begin; p + stringLength <= end; p++) {
+            if (memcmp(p, kPLSnapshotLogString, stringLength) != 0) continue;
+            if (stringAddress) return;   // ambiguous: do not guess
+            stringAddress = (uintptr_t)p;
+        }
+        PLRootLog(@"[prime] slide %#lx string %p", (unsigned long)slide, (void *)stringAddress);
+        if (!stringAddress) return;
+
+        const uint32_t *insns = (const uint32_t *)(textSection + slide);
+        size_t count = textSectionSize / sizeof(uint32_t);
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t addAddress = 0;
+            if (!PLInstructionTargetsString(insns, count, i, stringAddress, &addAddress)) continue;
+            PLRootLog(@"[prime] string ref %p", (void *)addAddress);
+
+            // The nearest prologue before the reference is the getter. The function is a few
+            // hundred bytes long; anything further away means the prologue pattern changed.
+            size_t limit = i > 512 ? i - 512 : 0;
+            for (size_t k = i + 1; k-- > limit;) {
+                if (insns[k] == 0xD503237F) {   // pacibsp
+                    getter = (const void *)&insns[k];
+                    PLRootLog(@"[prime] getter %p (string %p, ref %p)",
+                              getter, (void *)stringAddress, (void *)addAddress);
+                    return;
+                }
+            }
+        }
+        PLRootLog(@"[prime] no getter prologue found for snapshot log string");
+    });
+    return getter;
+}
+
+// Builds the model's snapshot before SwiftUI asks for it, so the injection lands in the first
+// evaluation rather than in a follow-up frame. Only called from the runloop observer, before
+// CoreAnimation's commit evaluates SwiftUI.
+static void PLPrimeSnapshot(PLRootContext *ctx) {
+    const void *getter = PLFindCachedDataModelGetter();
+    if (!getter) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            PLRootLog(@"[prime] snapshot getter unavailable");
+            PLRootDegradeLog(@"snapshot getter unavailable");
+        });
+        return;
+    }
+    void *result[3] = { NULL, NULL, NULL };
+    PLCallSwiftGetter((__bridge void *)ctx->model, (void *)getter, result);
+    PLReleaseSwiftArray(result[0]);
+    PLReleaseSwiftArray(result[1]);
+    PLReleaseSwiftArray(result[2]);
+    PLRootLog(@"[prime] built snapshot %p with %td sections",
+              *(const void *const *)ctx->snapshot, PLSwiftArrayCount(ctx->snapshot));
 }
 
 #if DEBUG
@@ -855,9 +1040,13 @@ static NSInteger PLSectionInsertIndex(PLRootContext *ctx) {
     return index;
 }
 
-void PLRootListInjectTweakSection(void) {
+// Returns YES when this snapshot is finished with: either the section was written, or there are
+// no entries to write. Returns NO when the snapshot was not ready yet (for example it has no link
+// section to copy as a template), so the caller can try again on the next snapshot instead of
+// recording this one as injected.
+BOOL PLRootListInjectTweakSection(void) {
     PLRootContext ctx;
-    if (!PLResolve(&ctx)) { PLRootLog(@"[inject] model not reachable"); return; }
+    if (!PLResolve(&ctx)) { PLRootLog(@"[inject] model not reachable"); return NO; }
 
 #if DEBUG
     PLRootLog(@"[inject] sections: count %td capacity %td",
@@ -875,7 +1064,7 @@ void PLRootListInjectTweakSection(void) {
     NSArray<NSString *> *titles = PLTweakTitles();
     PLRootLog(@"[inject] %lu tweak(s): %@", (unsigned long)titles.count,
               [titles componentsJoinedByString:@", "]);
-    if (titles.count == 0) return;
+    if (titles.count == 0) return YES;
 
     // A plain link section serves as the template: the shape the injected rows need. Copying one
     // avoids constructing a Swift value from nothing.
@@ -883,12 +1072,12 @@ void PLRootListInjectTweakSection(void) {
     const void *templateSection = PLTemplateSection(&ctx, &templateItem);
     if (!templateSection || !templateItem) {
         PLRootLog(@"[inject] no link section to copy");
-        return;
+        return NO;
     }
     const void *templateItems = (const uint8_t *)templateSection + ctx.sectionItems;
 
     void *items = PLSwiftArrayAllocate(templateItems, (NSInteger)titles.count, ctx.itemStride, 7);
-    if (!items) { PLRootLog(@"[inject] item array allocation failed"); return; }
+    if (!items) { PLRootLog(@"[inject] item array allocation failed"); return NO; }
     uint8_t *itemBase = (uint8_t *)items + PLSwiftArrayElementOffset();
     for (NSUInteger i = 0; i < titles.count; i++) {
         void *item = itemBase + i * ctx.itemStride;
@@ -905,7 +1094,7 @@ void PLRootListInjectTweakSection(void) {
             PLRootLog(@"[inject] row %lu (%@) is a switch", (unsigned long)i, titles[i]);
         } else if (!PLSetItemAppearance(&ctx, item, titles[i], image)) {
             PLRootLog(@"[inject] row %lu is not a link; aborting", (unsigned long)i);
-            return;
+            return NO;
         }
     }
 
@@ -932,7 +1121,7 @@ void PLRootListInjectTweakSection(void) {
         void *grown = PLSwiftArrayAllocate(ctx.snapshot, ctx.sectionCount + 1, ctx.sectionStride, 7);
         if (!grown) {
             PLRootLog(@"[inject] could not grow the section array past %td", capacity);
-            return;
+            return NO;
         }
         // Copied around the gap the new section goes into.
         uint8_t *base = (uint8_t *)grown + PLSwiftArrayElementOffset();
@@ -973,6 +1162,7 @@ void PLRootListInjectTweakSection(void) {
     *(NSInteger *)(storage + kPLArrayCountOffset) = ctx.sectionCount + 1;
     PLRootLog(@"[inject] section %td of %td holds %lu row(s)",
               index, capacity, (unsigned long)titles.count);
+    return YES;
 }
 
 // When the app last came back to the foreground. Settings rewrites its selection on the way back
@@ -1246,6 +1436,18 @@ void PLRootListFillDetailColumn(void) {
 // else is treated as a rebuild and injected into.
 static const void *gPLInjectedInto = NULL;
 static NSInteger gPLInjectedCount = -1;
+// A snapshot that could not be injected yet (for example it arrived before a link template
+// section did). Kept separately so the same buffer is not retried on every runloop turn, while a
+// later rebuild -- or the same buffer with a changed section count -- still gets a fresh attempt.
+static const void *gPLRetryInto = NULL;
+static NSInteger gPLRetryCount = -1;
+
+// The model and its snapshot appear a few run loop turns into launch, and an early snapshot may
+// lack a template section for a moment; only a failure that persists is worth reporting.
+static CFAbsoluteTime gPLResolveMissingSince = 0;
+static BOOL gPLResolveMissingLogged = NO;
+static CFAbsoluteTime gPLInjectFailSince = 0;
+static BOOL gPLInjectFailLogged = NO;
 
 static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
     // Ahead of everything else, and ahead of the model resolving: the scroll position has to be
@@ -1253,7 +1455,27 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
     PLApplyHeldScroll();
 
     PLRootContext ctx;
-    if (!PLResolve(&ctx)) return;
+    BOOL ready = PLResolve(&ctx);
+    if (!ready && ctx.snapshot && !*(const void *const *)ctx.snapshot) {
+        PLPrimeSnapshot(&ctx);
+        ready = PLResolve(&ctx);
+    }
+    if (!ready) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (gPLResolveMissingSince == 0) gPLResolveMissingSince = now;
+        else if (now - gPLResolveMissingSince > 5.0 && !gPLResolveMissingLogged) {
+            gPLResolveMissingLogged = YES;
+            PLRootDegradeLog(@"root list model or snapshot unavailable");
+        }
+        return;
+    }
+    gPLResolveMissingSince = 0;
+
+    if (gPLInjectFailSince && !gPLInjectFailLogged &&
+        CFAbsoluteTimeGetCurrent() - gPLInjectFailSince > 5.0) {
+        gPLInjectFailLogged = YES;
+        PLRootDegradeLog(@"root list injection section unavailable");
+    }
 
     // The containment hook lands the first fill in the commit that would otherwise flash Apple's
     // own destination; this turn-by-turn pass covers restoring the host and any selection the
@@ -1263,6 +1485,7 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
     // Keeps almost every runloop turn to a couple of loads.
     const void *storage = *(const void *const *)ctx.snapshot;
     if (!storage || (storage == gPLInjectedInto && ctx.sectionCount == gPLInjectedCount)) return;
+    if (storage == gPLRetryInto && ctx.sectionCount == gPLRetryCount) return;
 
     PLRootLog(@"[injector] new snapshot %p with %td sections", storage, ctx.sectionCount);
 #if DEBUG
@@ -1276,7 +1499,17 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
         PLRootListLogSectionIdentities(&ctx);
     }
 #endif
-    PLRootListInjectTweakSection();
+    if (!PLRootListInjectTweakSection()) {
+        // Not ready yet: leave the snapshot unrecorded as injected and let a later rebuild retry.
+        if (gPLInjectFailSince == 0) gPLInjectFailSince = CFAbsoluteTimeGetCurrent();
+        gPLRetryInto = storage;
+        gPLRetryCount = ctx.sectionCount;
+        return;
+    }
+    gPLInjectFailSince = 0;
+    gPLInjectFailLogged = NO;
+    gPLRetryInto = NULL;
+    gPLRetryCount = -1;
 
     // Read back afterwards rather than remembered from before: when the array has to be grown, the
     // injection replaces this very pointer, and recording the old one would make the next turn
