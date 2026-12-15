@@ -9,13 +9,46 @@ build used on the maintainer's device.
 | | |
 |---|---|
 | Package | `com.tune.preferenceloader` (provides `preferenceloader`) |
-| Version | `2.3.3-13` (upstream 2.3.3 + the fixes below) |
+| Version | `2.3.3-14` (upstream 2.3.3 + the fixes below) |
 | Schemes | rootless, roothide, rootful |
 | License | LGPL-3.0 (see `LICENSE`) |
 
 ---
 
 ## What this fork adds
+
+### 2.3.3-14 — show the tweak section on the Settings root list's first frame
+
+Commit: *Show the root list tweak section on Settings' first frame* (`cb84655`)
+
+**Symptom.** On iOS 18, opening Settings shows the account card and the connectivity group first,
+and the 「插件」 row only appears a moment later. Once shown it should stay there.
+
+**Cause.** The root-list run loop observer was installed in `sceneDidBecomeActive:`, after the
+first root-list snapshot could already have been evaluated. More fundamentally, the first
+`_cachedDataModel` snapshot is built lazily inside the SwiftUI body's getter, so an observer that
+only reads the model always lands one frame late. A snapshot that could not be injected (for
+example because the link template section had not arrived yet) was also recorded as injected and
+never retried.
+
+**Fix.**
+
+- `Tweak.xm`: install the root-list observer from `%ctor` when the iOS 18 scene delegate class is
+  present; keep the `sceneDidBecomeActive:` call as an idempotent fallback.
+- `PLRootList.m`: make `PLRootListInjectTweakSection` return whether the snapshot was finished
+  with, and track failed snapshots separately so a later rebuild is retried. In the observer,
+  locate the Preferences `_cachedDataModel` getter at runtime and call it through a small assembly
+  trampoline to build the snapshot before SwiftUI evaluates it, so the tweak section is injected
+  into the first frame.
+- `PLRootList.m`: add a one-time release `NSLog` reason when the model, ABI, getter, or injection
+  section stays unavailable; the root list is left untouched in those cases.
+
+**Verified on** iOS 18.4, iPhone SE2, roothide, release 2.3.3-14: the first visible Settings root
+frame already contains 「插件」 below the account card and above the connectivity group; the row
+stays in place while staying, scrolling, returning from the plugin list, and reopening Settings.
+The plugin list, search, plugin panel and back navigation still work, the root page has no
+duplicate Bluetooth accessory group, and no new Preferences crash reports appear.
+`FINALPACKAGE=1` builds contain none of the debug logging.
 
 ### 2.3.3-13 — keep an open tweak page when an accessory connects
 

@@ -7,8 +7,11 @@ Description: Adds tweak panels to the iOS 18 Settings app
  entries to Settings. Drop-in replacement for the original
  PreferenceLoader; existing tweaks and SettingsNest work unchanged.
  .
- This build (tunecc fork 2.3.3-13) fixes iOS 18 Settings navigation:
+ This build (tunecc fork 2.3.3-14) fixes iOS 18 Settings root list and
+ navigation:
  .
+ * Shows the tweak section on the Settings root list's first frame and
+   keeps it visible across scroll, back and refresh.
  * Keeps an open tweak page, including deeper pages inside a panel, when
    a Bluetooth headphone connects or disconnects instead of jumping back
    to the Settings root list.
