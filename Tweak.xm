@@ -136,12 +136,25 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
    From iOS 18 the Settings root is a SwiftUI list and both classes hooked above are gone, so
    the specifier injection never runs. The entries are written into the SwiftUI model instead,
    as their own section at the bottom of the list. See PLRootList.h. */
+
+// The fixed entry URL is handled in the scene delegate, where it arrives. On a cold launch it
+// is there before the root list exists, so the open is retried until both the model and the
+// injected row are ready. Implemented below, with the navigation globals in reach.
+static BOOL PLDeepLinkHandleContexts(NSSet<UIOpenURLContext *> *contexts);
+static BOOL PLDeepLinkHandleColdContexts(NSSet<UIOpenURLContext *> *contexts);
+static NSSet<UIOpenURLContext *> *PLContextsWithoutTweakLinks(NSSet<UIOpenURLContext *> *contexts);
+static NSSet<UIOpenURLContext *> *PLUnfilteredURLContexts(UISceneConnectionOptions *options);
+
 %group RootList
 
 %hook _TtC11SettingsApp24SettingsAppSceneDelegate
 
 - (void)sceneDidBecomeActive:(id)scene {
 	%orig;
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] scene did become active; delegate %@",
+	                NSStringFromClass(object_getClass([(UIScene *)scene delegate]))]);
+#endif
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
 		// Normally already installed from %ctor. Kept here as a fallback for the case where the
@@ -149,6 +162,63 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 		// idempotent.
 		PLRootListInstallInjector();
 	});
+}
+
+%end
+
+%end
+
+// A scene that is already running receives the URL here. Settings gets the original call first,
+// so any prefs: page it knows still opens the way it always did; only prefs:root=Tweaks is
+// followed by this tweak's own open.
+%group DeepLinkOpen
+
+%hook _TtC11SettingsApp24SettingsAppSceneDelegate
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+#if DEBUG
+	for (UIOpenURLContext *context in URLContexts) {
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] scene openURLContexts: %@",
+		                context.URL.absoluteString ?: @"(nil)"]);
+	}
+#endif
+	%orig(scene, PLContextsWithoutTweakLinks(URLContexts));
+	if (PLDeepLinkHandleContexts(URLContexts)) {
+		PLRootListNote(@"[deep-link] URL opened while the scene was running");
+	}
+}
+
+%end
+
+%end
+
+// A scene that Settings launches for the URL carries it in the connection options instead, and
+// -openURLContexts: is not called for that first one.
+%group DeepLinkConnect
+
+%hook _TtC11SettingsApp24SettingsAppSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
+	NSSet<UIOpenURLContext *> *contexts = PLUnfilteredURLContexts(connectionOptions);
+#if DEBUG
+	for (UIOpenURLContext *context in contexts) {
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] scene connect URL: %@",
+		                context.URL.absoluteString ?: @"(nil)"]);
+	}
+	@try {
+		NSDictionary *launchOptions = [connectionOptions valueForKey:@"_launchOptionsDictionary"];
+		id value = launchOptions[@"_UISceneConnectionOptionsURLContextKey"];
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] launch option keys: %@; URL value %@ %@",
+		                launchOptions.allKeys, [value class], value]);
+	} @catch (NSException *exception) {
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] launch options unreadable: %@",
+		                exception.reason]);
+	}
+#endif
+	%orig;
+	if (PLDeepLinkHandleColdContexts(contexts)) {
+		PLRootListNote(@"[deep-link] cold-start URL seen at scene connect");
+	}
 }
 
 %end
@@ -401,6 +471,11 @@ static void PLDetachStaleFallbackChildren(UIViewController *host);
 	// replaces it with a second copy of itself.
 	UIViewController *pane = (self.viewControllers.count == 1)
 		? PLRootListPaneForCurrentSelection() : nil;
+	// The deep link pushes the pane itself, with the selection already naming it. That is not the
+	// empty container Settings builds for a row, and treating it as one would learn the pane's
+	// own children as fallback pages and open the refusal window for a push that is not
+	// Settings'. It is forwarded as the ordinary push it is.
+	if (pane == controller) pane = nil;
 	if (pane) {
 		// UIKit raises if the same view controller is pushed twice, and an exception thrown out
 		// of here lands in the middle of SwiftUI's update, leaving the stack half-changed.
@@ -1009,8 +1084,41 @@ static void PLHookFallbackClass(NSString *className) {
 	NSMutableArray<UIViewController *> *rebuilt = [controllers mutableCopy];
 	BOOL changed = NO;
 
-	UIViewController *pane = nil;
-	if (rebuilt.count >= 2) {
+	// A URL that Settings handled itself appends the tweak's page as its own SwiftUI host on top
+	// of the entry it reserved for the selected row, and that reserved entry renders nothing:
+	// backing out of the page lands on an empty screen. The page is recognised by the controller
+	// it hosts -- the same class, and the same title, as one of this tweak's panes -- and the
+	// stack is collapsed to the root and the pane itself. Entries above the page are pages opened
+	// from it and keep their places.
+	UIViewController *linkedPane = nil;
+	NSInteger linkedIndex = NSNotFound;
+	for (NSInteger index = 1; index < (NSInteger)rebuilt.count; index++) {
+		UIViewController *host = rebuilt[(NSUInteger)index];
+		UIViewController *child = host.childViewControllers.firstObject;
+		if (!child || !child.title.length) continue;
+		if (!PLRootListHasEntryTitled(child.title)) continue;
+		UIViewController *candidate = PLRootListPaneForTitle(child.title);
+		if (!candidate || ![child isKindOfClass:candidate.class]) continue;
+		linkedPane = candidate;
+		linkedIndex = index;
+		break;
+	}
+	if (linkedPane && (linkedIndex != 1 || rebuilt.count != 2)) {
+		NSMutableArray<UIViewController *> *collapsed =
+			[NSMutableArray arrayWithObjects:rebuilt.firstObject, linkedPane, nil];
+		for (NSInteger index = linkedIndex + 1; index < (NSInteger)rebuilt.count; index++) {
+			[collapsed addObject:rebuilt[(NSUInteger)index]];
+		}
+		PLRootListNote([NSString stringWithFormat:
+		                @"[nav] deep-link stack collapsed to the root and %@ (host at index %ld of %lu)",
+		                linkedPane.title ?: @"the pane", (long)linkedIndex,
+		                (unsigned long)rebuilt.count]);
+		rebuilt = collapsed;
+		changed = YES;
+	}
+
+	UIViewController *pane = linkedPane;
+	if (!pane && rebuilt.count >= 2) {
 		pane = PLRootListPaneForCurrentSelection();
 		// The selection stops naming our row as soon as a row inside the pane is tapped, and it
 		// can be rewritten by Settings at other times as well. The pane that is already on the
@@ -1290,6 +1398,491 @@ static BOOL PLPopWouldDropPane(UINavigationController *navigation, UIViewControl
 %end
 /* }}} */
 
+/* {{{ The fixed entry URL
+   prefs:root=Tweaks opens the Tweaks list. Settings resolves prefs:root= for Apple's own pages
+   only, so the URL is caught at the scene and the row's pane is opened through the root list.
+   The same URL is what MCP open_url, Shortcuts and uiopen hand to the device. */
+static NSString *const kPLDeepLinkTweaksTitle = @"Tweaks";
+
+// The title the URL asks for, or nil when the URL is not prefs:root=Tweaks.
+//
+// prefs:root=Tweaks is the current shape, and prefs://root=Tweaks is accepted as well: the URL is
+// meant to be typed into automation tools, and either spelling reaches the scene. Only that exact
+// root is claimed -- every other prefs: URL keeps the behaviour Settings gives it.
+static NSString *PLDeepLinkTitleForURL(NSURL *url) {
+	if (![url isKindOfClass:NSURL.class]) return nil;
+	if (![url.scheme.lowercaseString isEqualToString:@"prefs"]) return nil;
+
+	NSString *rest = url.absoluteString;
+	NSRange colon = [rest rangeOfString:@":"];
+	if (colon.location == NSNotFound) return nil;
+	rest = [rest substringFromIndex:colon.location + 1];
+	if ([rest hasPrefix:@"//"]) rest = [rest substringFromIndex:2];
+	NSRange question = [rest rangeOfString:@"?"];
+	if (question.location != NSNotFound) rest = [rest substringFromIndex:question.location + 1];
+
+	for (NSString *pair in [rest componentsSeparatedByString:@"&"]) {
+		NSRange equals = [pair rangeOfString:@"="];
+		if (equals.location == NSNotFound) continue;
+		NSString *name = [pair substringToIndex:equals.location];
+		if (![name.lowercaseString isEqualToString:@"root"]) continue;
+		NSString *value = [pair substringFromIndex:equals.location + 1];
+		value = [value stringByRemovingPercentEncoding] ?: value;
+		if ([value caseInsensitiveCompare:kPLDeepLinkTweaksTitle] == NSOrderedSame) {
+			return kPLDeepLinkTweaksTitle;
+		}
+	}
+	return nil;
+}
+
+static void PLDeepLinkAttempt(NSString *title, NSInteger attempt) {
+	if (PLRootListOpenEntryTitled(title)) {
+		// The pane went on screen without going through the push substitution, so the window the
+		// housekeeping pop is refused in has not been opened by that path. Open it here, the same
+		// way a substituted push does.
+		gPLPaneShownAt = CACurrentMediaTime();
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] opened %@ on attempt %ld",
+		                title, (long)attempt + 1]);
+		return;
+	}
+	// A cold launch arrives before the scene has a window or the model has a snapshot, and the row
+	// itself waits for the injector. Both settle within a few seconds; the attempt is repeated
+	// rather than dropped, because this URL is the one thing an automation tool cannot retry by
+	// tapping through the list.
+	if (attempt >= 40) {
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] gave up opening %@ after %ld attempts",
+		                title, (long)attempt + 1]);
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+	               dispatch_get_main_queue(), ^{
+		PLDeepLinkAttempt(title, attempt + 1);
+	});
+}
+
+static BOOL PLDeepLinkHandleContexts(NSSet<UIOpenURLContext *> *contexts) {
+	BOOL handled = NO;
+	for (UIOpenURLContext *context in contexts) {
+		NSString *title = PLDeepLinkTitleForURL(context.URL);
+		if (!title) continue;
+		handled = YES;
+		PLDeepLinkAttempt(title, 0);
+	}
+	return handled;
+}
+
+// The first moments of a cold launch are spent building and rebuilding the navigation stacks.
+// Opening the row inside that window leaves a push whose transition never completes, and the
+// page is a snapshot of a table that had not read its rows yet. The URL is applied only after
+// the launch has settled, which is the same path a tap on the row takes.
+static BOOL PLDeepLinkHandleColdContexts(NSSet<UIOpenURLContext *> *contexts) {
+	BOOL handled = NO;
+	for (UIOpenURLContext *context in contexts) {
+		NSString *title = PLDeepLinkTitleForURL(context.URL);
+		if (!title) continue;
+		handled = YES;
+		PLRootListNote([NSString stringWithFormat:
+		                @"[deep-link] cold URL deferred until the launch settles: %@", title]);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+		               dispatch_get_main_queue(), ^{
+			PLDeepLinkAttempt(title, 0);
+		});
+	}
+	return handled;
+}
+
+// The same set without the URL this tweak owns. Settings' own handling of prefs:root=Tweaks
+// builds a second, empty page for the row and leaves an empty entry under it, so the URL is
+// taken out of what the original implementation sees and only this tweak's own open runs.
+static NSSet<UIOpenURLContext *> *PLContextsWithoutTweakLinks(NSSet<UIOpenURLContext *> *contexts) {
+	if (!contexts.count) return contexts;
+	NSMutableSet<UIOpenURLContext *> *kept = [NSMutableSet set];
+	for (UIOpenURLContext *context in contexts) {
+		if (!PLDeepLinkTitleForURL(context.URL)) [kept addObject:context];
+	}
+	return kept.count == contexts.count ? contexts : kept;
+}
+
+// The URL contexts a cold launch carries are rebuilt by UISceneConnectionOptions from its
+// launch options every time they are read, and the property itself is readonly. The getter is
+// what every reader -- Settings, SwiftUI and this tweak -- goes through, so the tweak's own URL
+// is filtered there. Our own handler asks the original getter for the unfiltered value.
+typedef NSSet<UIOpenURLContext *> *(*PLURLContextsGetterIMP)(id, SEL);
+static PLURLContextsGetterIMP gPLURLContextsGetter = NULL;
+typedef NSDictionary *(*PLLaunchOptionsGetterIMP)(id, SEL);
+static PLLaunchOptionsGetterIMP gPLLaunchOptionsGetter = NULL;
+
+static NSSet<UIOpenURLContext *> *PLURLContextsGetterReplacement(id self, SEL _cmd) {
+	NSSet *contexts = gPLURLContextsGetter ? gPLURLContextsGetter(self, _cmd) : nil;
+	return PLContextsWithoutTweakLinks(contexts);
+}
+
+// The URL contexts are also stored in the launch options dictionary, under a private key, and
+// that dictionary is what the getter above rebuilds them from. Settings reads the dictionary
+// itself on a cold launch, so the same URL is taken out of there as well.
+static NSDictionary *PLLaunchOptionsGetterReplacement(id self, SEL _cmd) {
+	NSDictionary *dictionary = gPLLaunchOptionsGetter ? gPLLaunchOptionsGetter(self, _cmd) : nil;
+	if (!dictionary.count) return dictionary;
+
+	id contexts = dictionary[@"_UISceneConnectionOptionsURLContextKey"];
+	NSSet *filtered = PLContextsWithoutTweakLinks(contexts);
+	if (filtered == contexts) return dictionary;
+
+	NSMutableDictionary *copy = [dictionary mutableCopy];
+	if (filtered.count) {
+		copy[@"_UISceneConnectionOptionsURLContextKey"] = filtered;
+	} else {
+		[copy removeObjectForKey:@"_UISceneConnectionOptionsURLContextKey"];
+	}
+	return copy;
+}
+
+// The value our own handler needs, read past both filters.
+static NSSet<UIOpenURLContext *> *PLUnfilteredURLContexts(UISceneConnectionOptions *options) {
+	if (gPLLaunchOptionsGetter) {
+		NSDictionary *dictionary =
+			gPLLaunchOptionsGetter(options, @selector(_launchOptionsDictionary));
+		id contexts = dictionary[@"_UISceneConnectionOptionsURLContextKey"];
+		if ([contexts isKindOfClass:[NSSet class]]) return contexts;
+		if ([contexts isKindOfClass:[NSArray class]]) return [NSSet setWithArray:contexts];
+	}
+	if (gPLURLContextsGetter) return gPLURLContextsGetter(options, @selector(URLContexts));
+	return options.URLContexts;
+}
+
+static void PLHookConnectionOptionsURLContexts(void) {
+	Class cls = objc_getClass("UISceneConnectionOptions");
+	if (!cls || gPLURLContextsGetter) return;
+
+	SEL launchOptionsSelector = @selector(_launchOptionsDictionary);
+	Method launchOptionsMethod = class_getInstanceMethod(cls, launchOptionsSelector);
+	if (launchOptionsMethod) {
+		IMP original = NULL;
+		MSHookMessageEx(cls, launchOptionsSelector, (IMP)PLLaunchOptionsGetterReplacement, &original);
+		gPLLaunchOptionsGetter = (PLLaunchOptionsGetterIMP)original;
+	}
+
+	SEL selector = @selector(URLContexts);
+	Method method = class_getInstanceMethod(cls, selector);
+	if (method) {
+		IMP original = NULL;
+		MSHookMessageEx(cls, selector, (IMP)PLURLContextsGetterReplacement, &original);
+		gPLURLContextsGetter = (PLURLContextsGetterIMP)original;
+	}
+	PLRootListNote(@"[deep-link] connection options URL getters filtered");
+}
+
+/* {{{ The scene delegate that actually receives the URL
+   Settings' own scene delegate is the superclass in the scene's delegate chain on iOS 18:
+   the running delegate is SwiftUI.AppSceneDelegate, which inherits -willConnectToSession:
+   from that class but implements -openURLContexts: itself. A %hook on the superclass sees
+   the cold launch and never sees a URL that arrives while the scene is running. The running
+   class is looked up by name at runtime -- it carries a module dot that a compile-time
+   %hook cannot spell -- and its method is hooked once. */
+typedef void (*PLSceneOpenURLContextsIMP)(id, SEL, UIScene *, NSSet<UIOpenURLContext *> *);
+static PLSceneOpenURLContextsIMP gPLSceneOpenURLContexts = NULL;
+static Class gPLSceneOpenURLContextsClass = Nil;
+
+static void PLSceneOpenURLContextsReplacement(id self, SEL _cmd, UIScene *scene,
+                                              NSSet<UIOpenURLContext *> *contexts) {
+#if DEBUG
+	for (UIOpenURLContext *context in contexts) {
+		PLRootListNote([NSString stringWithFormat:@"[deep-link] %@ openURLContexts: %@",
+		                NSStringFromClass(object_getClass(self)),
+		                context.URL.absoluteString ?: @"(nil)"]);
+	}
+#endif
+	NSSet<UIOpenURLContext *> *forwarded = PLContextsWithoutTweakLinks(contexts);
+	if (gPLSceneOpenURLContexts) gPLSceneOpenURLContexts(self, _cmd, scene, forwarded);
+	if (PLDeepLinkHandleContexts(contexts)) {
+		PLRootListNote(@"[deep-link] URL opened while the scene was running");
+	}
+}
+
+static void PLHookSceneDelegateURL(void) {
+	Class cls = objc_getClass("SwiftUI.AppSceneDelegate");
+	if (!cls) return;
+	if (cls == gPLSceneOpenURLContextsClass) return;
+
+	SEL selector = @selector(scene:openURLContexts:);
+	Method method = class_getInstanceMethod(cls, selector);
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] %@; %@ scene:openURLContexts:",
+	                NSStringFromClass(cls), method ? @"implements" : @"does not implement"]);
+#endif
+	if (!method) return;
+	if (gPLSceneOpenURLContextsClass) {
+		PLRootListNote(@"[deep-link] a second scene delegate class appeared; not hooking it");
+		return;
+	}
+
+	IMP original = NULL;
+	MSHookMessageEx(cls, selector, (IMP)PLSceneOpenURLContextsReplacement, &original);
+	gPLSceneOpenURLContexts = (PLSceneOpenURLContextsIMP)original;
+	gPLSceneOpenURLContextsClass = cls;
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] scene delegate URL hook installed on %@",
+	                NSStringFromClass(cls)]);
+}
+/* }}} */
+
+/* {{{ The application delegate's URL entry
+   A URL handed to Settings while it is already running does not always travel through the
+   scene delegate: prefs:root= URLs are also delivered to the application delegate, and that
+   is where Settings' own prefs: handling lives. The delegate is a Swift class the tweak
+   cannot name at compile time, so it is found from the running application and its method is
+   hooked once, shortly after launch. Only a URL for this tweak is claimed; everything else
+   still sees the original implementation and its own behaviour. */
+typedef BOOL (*PLAppDelegateOpenURLIMP)(id, SEL, UIApplication *, NSURL *, NSDictionary *);
+static PLAppDelegateOpenURLIMP gPLAppDelegateOpenURL = NULL;
+static Class gPLAppDelegateURLClass = Nil;
+
+static BOOL PLAppDelegateOpenURLReplacement(id self, SEL _cmd, UIApplication *application,
+                                            NSURL *url, NSDictionary *options) {
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] app delegate %@ received %@",
+	                NSStringFromClass(object_getClass(self)), url.absoluteString ?: @"(nil)"]);
+#endif
+	BOOL result = gPLAppDelegateOpenURL
+		? gPLAppDelegateOpenURL(self, _cmd, application, url, options) : NO;
+	if (PLDeepLinkTitleForURL(url)) {
+		PLRootListNote(@"[deep-link] the URL belongs to the tweak; opening Tweaks");
+		PLDeepLinkAttempt(kPLDeepLinkTweaksTitle, 0);
+	}
+	return result;
+}
+
+static void PLHookApplicationDelegateURL(void) {
+	Class applicationClass = objc_getClass("UIApplication");
+	if (!applicationClass || ![applicationClass respondsToSelector:@selector(sharedApplication)]) return;
+
+	UIApplication *application = [(id)applicationClass sharedApplication];
+	id delegate = application.delegate;
+	Class cls = object_getClass(delegate);
+	if (!cls || cls == gPLAppDelegateURLClass) return;
+
+	SEL selector = @selector(application:openURL:options:);
+	Method method = class_getInstanceMethod(cls, selector);
+#if DEBUG
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] app delegate is %@; %@ application:openURL:options:",
+	                NSStringFromClass(cls), method ? @"implements" : @"does not implement"]);
+#endif
+	if (!method) return;
+	if (gPLAppDelegateURLClass) {
+		// Hooking a second class with the one saved original would forward the new class's calls
+		// to the old class's implementation. The delegate class does not change during a launch;
+		// if it ever does, leave the new one alone rather than risk that.
+		PLRootListNote(@"[deep-link] a second application delegate class appeared; not hooking it");
+		return;
+	}
+
+	IMP original = NULL;
+	MSHookMessageEx(cls, selector, (IMP)PLAppDelegateOpenURLReplacement, &original);
+	gPLAppDelegateOpenURL = (PLAppDelegateOpenURLIMP)original;
+	gPLAppDelegateURLClass = cls;
+	PLRootListNote([NSString stringWithFormat:@"[deep-link] app delegate URL hook installed on %@",
+	                NSStringFromClass(cls)]);
+}
+
+#if DEBUG
+// Which URL-related methods actually exist on the classes that can receive one. A warm URL is
+// delivered through one of these; printing them narrows the search without a debugger.
+static void PLDumpMethodsContaining(NSString *label, Class cls, NSArray<NSString *> *needles) {
+	if (!cls) {
+		PLRootListNote([NSString stringWithFormat:@"[urlroute] %@: class missing", label]);
+		return;
+	}
+	NSUInteger found = 0;
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	for (unsigned int i = 0; methods && i < count; i++) {
+		NSString *name = @(sel_getName(method_getName(methods[i])));
+		for (NSString *needle in needles) {
+			if ([name rangeOfString:needle].location == NSNotFound) continue;
+			PLRootListNote([NSString stringWithFormat:@"[urlroute] %@ -%@ %s", label, name,
+			                method_getTypeEncoding(methods[i])]);
+			found++;
+			break;
+		}
+	}
+	free(methods);
+	PLRootListNote([NSString stringWithFormat:@"[urlroute] %@: %lu method(s)", label, (unsigned long)found]);
+}
+
+static void PLDumpControllerTree(UIViewController *controller, NSInteger depth) {
+	if (!controller || depth > 5) return;
+	NSMutableString *indent = [NSMutableString string];
+	for (NSInteger i = 0; i < depth; i++) [indent appendString:@"  "];
+	NSString *detail = @"";
+	if ([controller isKindOfClass:[UINavigationController class]]) {
+		NSMutableArray<NSString *> *names = [NSMutableArray array];
+		for (UIViewController *entry in ((UINavigationController *)controller).viewControllers) {
+			[names addObject:[NSString stringWithFormat:@"%@/\"%@\"",
+			                  NSStringFromClass(entry.class), entry.title ?: @""]];
+		}
+		detail = [NSString stringWithFormat:@" stack [%@]", [names componentsJoinedByString:@" > "]];
+	} else if ([controller isKindOfClass:[UISplitViewController class]]) {
+		UISplitViewController *split = (UISplitViewController *)controller;
+		detail = [NSString stringWithFormat:@" collapsed %d displayMode %ld",
+		          split.isCollapsed, (long)split.displayMode];
+	}
+	PLRootListNote([NSString stringWithFormat:@"[structure] %@%@/%p/\"%@\"%@", indent,
+	                NSStringFromClass(controller.class), controller, controller.title ?: @"", detail]);
+	for (UIViewController *child in controller.childViewControllers) {
+		PLDumpControllerTree(child, depth + 1);
+	}
+	PLDumpControllerTree(controller.presentedViewController, depth + 1);
+}
+
+static void PLDumpViewStructure(void) {
+	for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+		if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+		UIWindowScene *windowScene = (UIWindowScene *)scene;
+		for (UIWindow *window in windowScene.windows) {
+			PLRootListNote([NSString stringWithFormat:
+			                @"[structure] scene %p active %ld window %p key %d",
+			                scene, (long)windowScene.activationState, window, window.isKeyWindow]);
+			PLDumpControllerTree(window.rootViewController, 0);
+		}
+	}
+}
+
+// Settings' own prefs: URL router. Every class from the Settings/Preferences modules is scanned
+// for selectors that could take a URL, so the handler the cold launch uses can be named.
+static void PLDumpSettingsURLSelectors(void) {
+	int count = objc_getClassList(NULL, 0);
+	if (count <= 0) return;
+	Class *classes = (Class *)malloc(sizeof(Class) * (NSUInteger)count);
+	if (!classes) return;
+	count = objc_getClassList(classes, count);
+	NSUInteger classesMatched = 0;
+	NSUInteger selectorsFound = 0;
+	for (int i = 0; i < count; i++) {
+		const char *className = class_getName(classes[i]);
+		if (!strstr(className, "Settings") && !strstr(className, "Preferences") &&
+		    !strstr(className, "Prefs")) continue;
+		classesMatched++;
+
+		BOOL wholeClass = strstr(className, "SettingsAppNavigationModel") ||
+			strstr(className, "SettingsService") || strstr(className, "URLRouting") ||
+			strstr(className, "URLRoute");
+		unsigned int methodCount = 0;
+		Method *methods = class_copyMethodList(classes[i], &methodCount);
+		for (unsigned int j = 0; methods && j < methodCount; j++) {
+			const char *selector = sel_getName(method_getName(methods[j]));
+			BOOL interesting = strstr(selector, "URL") || strstr(selector, "url") ||
+				strstr(selector, "prefs") || strstr(selector, "Prefs") ||
+				strstr(selector, "root=");
+			if (!wholeClass && !interesting) continue;
+			PLRootListNote([NSString stringWithFormat:@"[urlroute] %s -%s %s", className, selector,
+			                method_getTypeEncoding(methods[j])]);
+			selectorsFound++;
+		}
+		free(methods);
+	}
+	free(classes);
+	PLRootListNote([NSString stringWithFormat:@"[urlroute] settings classes %lu, URL selectors %lu",
+	                (unsigned long)classesMatched, (unsigned long)selectorsFound]);
+}
+
+static void PLDumpURLRouting(void) {
+	NSArray<NSString *> *needles = @[@"URL", @"url", @"Open", @"open", @"connect", @"continue"];
+	Class applicationClass = objc_getClass("UIApplication");
+	Class sceneClass = objc_getClass("UIScene");
+	Class windowSceneClass = objc_getClass("UIWindowScene");
+	Class appDelegateClass = objc_getClass("SwiftUI.AppDelegate");
+	Class settingsDelegateClass = objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate");
+
+	PLDumpMethodsContaining(@"scene delegate", settingsDelegateClass, needles);
+	PLDumpMethodsContaining(@"app delegate", appDelegateClass, needles);
+	PLDumpMethodsContaining(@"UIApplication", applicationClass, needles);
+	PLDumpMethodsContaining(@"UIScene", sceneClass, needles);
+	PLDumpMethodsContaining(@"UIWindowScene", windowSceneClass, needles);
+
+	Class optionsClass = objc_getClass("UISceneConnectionOptions");
+	unsigned int ivarCount = 0;
+	Ivar *ivars = optionsClass ? class_copyIvarList(optionsClass, &ivarCount) : NULL;
+	for (unsigned int i = 0; ivars && i < ivarCount; i++) {
+		PLRootListNote([NSString stringWithFormat:@"[urlroute] UISceneConnectionOptions ivar %s %s",
+		                ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i])]);
+	}
+	free(ivars);
+	PLDumpMethodsContaining(@"UISceneConnectionOptions", optionsClass,
+	                        @[@"URL", @"url", @"ptions", @"ontext"]);
+
+	UIApplication *application = [(id)applicationClass sharedApplication];
+	PLRootListNote([NSString stringWithFormat:@"[urlroute] running delegate %@",
+	                NSStringFromClass(object_getClass(application.delegate))]);
+	for (UIScene *scene in application.connectedScenes) {
+		PLRootListNote([NSString stringWithFormat:@"[urlroute] running scene %@ delegate %@",
+		                NSStringFromClass(scene.class), NSStringFromClass(object_getClass(scene.delegate))]);
+		for (Class cls = object_getClass(scene.delegate); cls; cls = class_getSuperclass(cls)) {
+			PLRootListNote([NSString stringWithFormat:@"[urlroute]   delegate chain %@",
+			                NSStringFromClass(cls)]);
+		}
+		PLDumpMethodsContaining(@"running scene delegate", object_getClass(scene.delegate), needles);
+	}
+}
+#endif
+/* }}} */
+
+// Both URL entries are installed together: the scene delegate receives a URL while the scene
+// is running, the application delegate receives one when the platform delivers it there.
+static void PLInstallURLHooks(void) {
+	PLHookSceneDelegateURL();
+	PLHookApplicationDelegateURL();
+}
+
+#if DEBUG
+// Which of UIApplication's inbound URL methods the launch URL actually goes through. Both are
+// void-returning private methods; the original is always called, this only records the call.
+static void (*gPLOrigApplicationOpenURLPayload)(id, SEL, id, id);
+static void (*gPLOrigApplicationOpenURLAction)(id, SEL, id, id, id);
+static void (*gPLOrigApplicationOpenURL)(id, SEL, id);
+
+static void PLApplicationOpenURLPayload(id self, SEL _cmd, id url, id payload) {
+	NSString *description = [payload description] ?: @"(nil)";
+	if (description.length > 500) description = [description substringToIndex:500];
+	PLRootListNote([NSString stringWithFormat:@"[urlroute] _applicationOpenURL:payload: %@ | %@",
+	                url, description]);
+	if (gPLOrigApplicationOpenURLPayload) gPLOrigApplicationOpenURLPayload(self, _cmd, url, payload);
+}
+
+static void PLApplicationOpenURLAction(id self, SEL _cmd, id action, id payload, id origin) {
+	NSString *description = [payload description] ?: @"(nil)";
+	if (description.length > 500) description = [description substringToIndex:500];
+	PLRootListNote([NSString stringWithFormat:
+	                @"[urlroute] _applicationOpenURLAction:payload:origin: %@ | %@ | %@",
+	                action, description, origin]);
+	if (gPLOrigApplicationOpenURLAction) gPLOrigApplicationOpenURLAction(self, _cmd, action, payload, origin);
+}
+
+static void PLApplicationOpenURL(id self, SEL _cmd, id url) {
+	PLRootListNote([NSString stringWithFormat:@"[urlroute] applicationOpenURL: %@", url]);
+	if (gPLOrigApplicationOpenURL) gPLOrigApplicationOpenURL(self, _cmd, url);
+}
+
+static void PLInstallApplicationURLDiagnostics(void) {
+	Class cls = objc_getClass("UIApplication");
+	if (!cls) return;
+
+	SEL payloadSelector = @selector(_applicationOpenURL:payload:);
+	if (class_getInstanceMethod(cls, payloadSelector)) {
+		MSHookMessageEx(cls, payloadSelector, (IMP)PLApplicationOpenURLPayload,
+		                (IMP *)&gPLOrigApplicationOpenURLPayload);
+	}
+	SEL actionSelector = @selector(_applicationOpenURLAction:payload:origin:);
+	if (class_getInstanceMethod(cls, actionSelector)) {
+		MSHookMessageEx(cls, actionSelector, (IMP)PLApplicationOpenURLAction,
+		                (IMP *)&gPLOrigApplicationOpenURLAction);
+	}
+	SEL openSelector = @selector(applicationOpenURL:);
+	if (class_getInstanceMethod(cls, openSelector)) {
+		MSHookMessageEx(cls, openSelector, (IMP)PLApplicationOpenURL,
+		                (IMP *)&gPLOrigApplicationOpenURL);
+	}
+}
+#endif
+
 #if DEBUG
 // Which navigation-related methods SwiftUI's hosting controllers override themselves. A call that
 // lands on a subclass override never reaches the UINavigationController hooks below, so this is
@@ -1350,6 +1943,13 @@ static void PLDumpNavigationStackOverrides(void) {
 	}
 #endif
 
+	// Before any scene connects: the getter is how every reader of a cold launch's URL contexts
+	// gets them, so the tweak's own URL is filtered out from the first read on.
+	PLHookConnectionOptionsURLContexts();
+#if DEBUG
+	PLInstallApplicationURLDiagnostics();
+#endif
+
 	// Only the two real root list controllers. Upstream also falls back to PSGGeneralController,
 	// which on iOS 18 and later is every launch, and puts the entries inside General; the root
 	// list injector places them at the bottom of the base Settings list instead.
@@ -1368,9 +1968,28 @@ static void PLDumpNavigationStackOverrides(void) {
 	// moving or renaming the scene delegate, an objc_getClass probe can.
 	PLRootListNote([NSString stringWithFormat:@"targetRootClass = %s",
 	               targetRootClass ? class_getName(targetRootClass) : "(none)"]);
-	if (objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate")) {
+	Class sceneDelegate = objc_getClass("_TtC11SettingsApp24SettingsAppSceneDelegate");
+	if (sceneDelegate) {
 		%init(RootList);
 		%init(Navigation);
+		// Only the URL callbacks the class actually implements are hooked. An inherited optional
+		// scene-delegate method can be absent, and a hook over a missing original has nothing to
+		// forward to.
+		BOOL hasOpenURLContexts =
+			class_getInstanceMethod(sceneDelegate, @selector(scene:openURLContexts:)) != NULL;
+		BOOL hasWillConnect =
+			class_getInstanceMethod(sceneDelegate, @selector(scene:willConnectToSession:options:)) != NULL;
+		if (hasOpenURLContexts) {
+			%init(DeepLinkOpen);
+		}
+		if (hasWillConnect) {
+			%init(DeepLinkConnect);
+		}
+#if DEBUG
+		PLRootListNote([NSString stringWithFormat:
+		                @"[deep-link] scene delegate: openURLContexts %d (hooked %d), willConnect %d (hooked %d)",
+		                hasOpenURLContexts, hasOpenURLContexts, hasWillConnect, hasWillConnect]);
+#endif
 		PLReopenRefusalWindowOnForeground();
 		// Install at load rather than waiting for sceneDidBecomeActive: the first root-list
 		// snapshot can be published and evaluated before the scene becomes active, and an
@@ -1390,7 +2009,38 @@ static void PLDumpNavigationStackOverrides(void) {
 				PLDumpNavigationStackOverrides();
 			});
 		}
+		for (NSNumber *delay in @[@1.5, @6.0]) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+			                             (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+			               dispatch_get_main_queue(), ^{
+				PLDumpURLRouting();
+				PLDumpViewStructure();
+			});
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+		               dispatch_get_main_queue(), ^{
+			PLDumpSettingsURLSelectors();
+		});
 #endif
+	}
+
+	// The application delegate exists only after the app has started, and its Swift class is not
+	// available to a compile-time %hook. It is looked up on the main queue a few moments later,
+	// and again on every activation, so a delegate created late is still caught.
+	if (objc_getClass("UIApplication")) {
+		for (NSNumber *delay in @[@0.5, @2.0, @5.0]) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+			                             (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+			               dispatch_get_main_queue(), ^{
+				PLInstallURLHooks();
+			});
+		}
+		[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+		                                                object:nil
+		                                                 queue:nil
+		                                            usingBlock:^(NSNotification *notification) {
+			PLInstallURLHooks();
+		}];
 	}
 
 	_Firmware_lt_60 = kCFCoreFoundationVersionNumber < 793.00;

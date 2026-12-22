@@ -33,6 +33,7 @@
 #import <ptrauth.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <unistd.h>
 
 #define DEBUG_TAG "PreferenceLoader"
 #import "debug.h"
@@ -40,8 +41,21 @@
 // DEBUG builds only. NSLog is not reachable from a shell on the device, so lines are also
 // appended to a file. /var/mobile is identical on rootful, rootless and roothide, so the path
 // carries no package-scheme prefix; the directory has to exist and be writable before first
-// launch, because Preferences' sandbox will not create it.
+// launch, because Preferences' sandbox will not create it. Preferences' sandbox allows the
+// process's own temporary directory but not an arbitrary path under /var/mobile, so the same
+// line also goes there; whichever file the test can read is authoritative.
 #if DEBUG
+static void PLRootAppend(NSString *path, NSData *data) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [[NSFileManager defaultManager] createFileAtPath:path contents:data attributes:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    [fh writeData:data];
+    [fh closeFile];
+}
+
 static void PLRootLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 static void PLRootLog(NSString *fmt, ...) {
     va_list args;
@@ -50,21 +64,28 @@ static void PLRootLog(NSString *fmt, ...) {
     va_end(args);
     NSLog(@"PreferenceLoader! %@", body);
 
-    NSString *path = @"/var/mobile/pl/rootlist.log";
     NSData *data = [[body stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [[NSFileManager defaultManager] createFileAtPath:path contents:data attributes:nil];
-        [body release];
-        return;
-    }
-    [fh seekToEndOfFile];
-    [fh writeData:data];
-    [fh closeFile];
+    PLRootAppend(@"/var/mobile/pl/rootlist.log", data);
+    PLRootAppend([NSTemporaryDirectory() stringByAppendingPathComponent:@"rootlist.log"], data);
     [body release];
 }
 #else
 #define PLRootLog(...)
+#endif
+
+#if DEBUG
+// Debug-build switches for the two failure paths that cannot be reached on a healthy device.
+// The presence of the file is the switch, so a test can arm and disarm it with scp; nothing
+// here is compiled into a release build. Preferences' sandbox grants writes under /var/mobile/tmp
+// but refused access()/stat on the same path on this jailbreak, so the check opens the file
+// instead -- the same grant that lets the note file be appended there.
+static BOOL PLFaultPresent(NSString *name) {
+    NSString *path = [@"/var/mobile/tmp" stringByAppendingPathComponent:name];
+    FILE *fp = fopen(path.fileSystemRepresentation, "r");
+    if (!fp) return NO;
+    fclose(fp);
+    return YES;
+}
 #endif
 
 // A permanent failure is reported once even in release builds: the root list stays untouched, and
@@ -73,6 +94,10 @@ static void PLRootDegradeLog(NSString *reason) {
     static BOOL logged = NO;
     if (logged) return;
     logged = YES;
+#if DEBUG
+    PLRootLog(@"[degrade] %@", reason);
+    PLRootListNote([NSString stringWithFormat:@"[degrade] %@", reason]);
+#endif
     NSLog(@"PreferenceLoader! degraded: %@; root list left untouched", reason);
 }
 
@@ -155,6 +180,18 @@ static __unsafe_unretained id PLRootListModel(Class listModel) {
 
 static BOOL PLResolve(PLRootContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
+
+#if DEBUG
+    if (PLFaultPresent(@"pl_fault_degrade")) {
+        static BOOL noted = NO;
+        if (!noted) {
+            noted = YES;
+            PLRootLog(@"[fault] resolve forced to fail (pl_fault_degrade)");
+            PLRootListNote(@"[fault] resolve forced to fail (pl_fault_degrade)");
+        }
+        return NO;
+    }
+#endif
 
     ctx->sectionMeta   = PLSwiftTypeByMangledName(kPLSectionModelType);
     ctx->itemMeta      = PLSwiftTypeByMangledName(kPLItemModelType);
@@ -272,85 +309,112 @@ static BOOL PLInstructionTargetsString(const uint32_t *insns, size_t count, size
     return NO;
 }
 
-static const void *PLFindCachedDataModelGetter(void) {
-    static const void *getter = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        // The image list's first entry is not the app executable in every injected process, so
-        // the app image is identified by its path instead of by index.
-        const struct mach_header_64 *header = NULL;
-        uint32_t imageCount = _dyld_image_count();
-        for (uint32_t i = 0; i < imageCount; i++) {
-            const char *name = _dyld_get_image_name(i);
-            if (!name || !strstr(name, "Preferences.app/Preferences")) continue;
-            header = (const struct mach_header_64 *)_dyld_get_image_header(i);
-            PLRootLog(@"[prime] image %u %s header %p", i, name, header);
-            break;
-        }
-        if (!header || header->magic != MH_MAGIC_64) {
-            PLRootLog(@"[prime] Preferences image not found (%u images)", imageCount);
-            return;
-        }
+// One scan of the Preferences image for the getter. NULL when the string or its reference is not
+// there yet.
+static const void *PLScanForCachedDataModelGetter(void) {
+    // The image list's first entry is not the app executable in every injected process, so
+    // the app image is identified by its path instead of by index.
+    const struct mach_header_64 *header = NULL;
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "Preferences.app/Preferences")) continue;
+        header = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        PLRootLog(@"[prime] image %u %s header %p", i, name, header);
+        break;
+    }
+    if (!header || header->magic != MH_MAGIC_64) {
+        PLRootLog(@"[prime] Preferences image not found (%u images)", imageCount);
+        return NULL;
+    }
 
-        uintptr_t textVM = 0, textSize = 0;
-        uintptr_t textSection = 0, textSectionSize = 0;
-        const struct load_command *cmd = (const struct load_command *)(header + 1);
-        for (uint32_t i = 0; i < header->ncmds; i++) {
-            if (cmd->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
-                if (strcmp(seg->segname, "__TEXT") == 0) {
-                    textVM = (uintptr_t)seg->vmaddr;
-                    textSize = (uintptr_t)seg->vmsize;
-                    const struct section_64 *sect = (const struct section_64 *)(seg + 1);
-                    for (uint32_t s = 0; s < seg->nsects; s++, sect++) {
-                        if (strcmp(sect->sectname, "__text") == 0) {
-                            textSection = (uintptr_t)sect->addr;
-                            textSectionSize = (uintptr_t)sect->size;
-                        }
+    uintptr_t textVM = 0, textSize = 0;
+    uintptr_t textSection = 0, textSectionSize = 0;
+    const struct load_command *cmd = (const struct load_command *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                textVM = (uintptr_t)seg->vmaddr;
+                textSize = (uintptr_t)seg->vmsize;
+                const struct section_64 *sect = (const struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; s++, sect++) {
+                    if (strcmp(sect->sectname, "__text") == 0) {
+                        textSection = (uintptr_t)sect->addr;
+                        textSectionSize = (uintptr_t)sect->size;
                     }
                 }
             }
-            cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
         }
-        PLRootLog(@"[prime] text vm %p size %#lx section %p size %#lx",
-                  (void *)textVM, (unsigned long)textSize,
-                  (void *)textSection, (unsigned long)textSectionSize);
-        if (!textVM || !textSize || !textSection || !textSectionSize) return;
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    PLRootLog(@"[prime] text vm %p size %#lx section %p size %#lx",
+              (void *)textVM, (unsigned long)textSize,
+              (void *)textSection, (unsigned long)textSectionSize);
+    if (!textVM || !textSize || !textSection || !textSectionSize) return NULL;
 
-        uintptr_t slide = (uintptr_t)header - textVM;
-        const uint8_t *begin = (const uint8_t *)(textVM + slide);
-        const uint8_t *end = begin + textSize;
-        const size_t stringLength = sizeof(kPLSnapshotLogString);
-        uintptr_t stringAddress = 0;
-        for (const uint8_t *p = begin; p + stringLength <= end; p++) {
-            if (memcmp(p, kPLSnapshotLogString, stringLength) != 0) continue;
-            if (stringAddress) return;   // ambiguous: do not guess
-            stringAddress = (uintptr_t)p;
-        }
-        PLRootLog(@"[prime] slide %#lx string %p", (unsigned long)slide, (void *)stringAddress);
-        if (!stringAddress) return;
+    uintptr_t slide = (uintptr_t)header - textVM;
+    const uint8_t *begin = (const uint8_t *)(textVM + slide);
+    const uint8_t *end = begin + textSize;
+    const size_t stringLength = sizeof(kPLSnapshotLogString);
+    uintptr_t stringAddress = 0;
+    for (const uint8_t *p = begin; p + stringLength <= end; p++) {
+        if (memcmp(p, kPLSnapshotLogString, stringLength) != 0) continue;
+        if (stringAddress) return NULL;   // ambiguous: do not guess
+        stringAddress = (uintptr_t)p;
+    }
+    PLRootLog(@"[prime] slide %#lx string %p", (unsigned long)slide, (void *)stringAddress);
+    if (!stringAddress) return NULL;
 
-        const uint32_t *insns = (const uint32_t *)(textSection + slide);
-        size_t count = textSectionSize / sizeof(uint32_t);
-        for (size_t i = 0; i < count; i++) {
-            uintptr_t addAddress = 0;
-            if (!PLInstructionTargetsString(insns, count, i, stringAddress, &addAddress)) continue;
-            PLRootLog(@"[prime] string ref %p", (void *)addAddress);
+    const uint32_t *insns = (const uint32_t *)(textSection + slide);
+    size_t count = textSectionSize / sizeof(uint32_t);
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t addAddress = 0;
+        if (!PLInstructionTargetsString(insns, count, i, stringAddress, &addAddress)) continue;
+        PLRootLog(@"[prime] string ref %p", (void *)addAddress);
 
-            // The nearest prologue before the reference is the getter. The function is a few
-            // hundred bytes long; anything further away means the prologue pattern changed.
-            size_t limit = i > 512 ? i - 512 : 0;
-            for (size_t k = i + 1; k-- > limit;) {
-                if (insns[k] == 0xD503237F) {   // pacibsp
-                    getter = (const void *)&insns[k];
-                    PLRootLog(@"[prime] getter %p (string %p, ref %p)",
-                              getter, (void *)stringAddress, (void *)addAddress);
-                    return;
-                }
+        // The nearest prologue before the reference is the getter. The function is a few
+        // hundred bytes long; anything further away means the prologue pattern changed.
+        size_t limit = i > 512 ? i - 512 : 0;
+        for (size_t k = i + 1; k-- > limit;) {
+            if (insns[k] == 0xD503237F) {   // pacibsp
+                const void *getter = (const void *)&insns[k];
+                PLRootLog(@"[prime] getter %p (string %p, ref %p)",
+                          getter, (void *)stringAddress, (void *)addAddress);
+                return getter;
             }
         }
-        PLRootLog(@"[prime] no getter prologue found for snapshot log string");
-    });
+    }
+    PLRootLog(@"[prime] no getter prologue found for snapshot log string");
+    return NULL;
+}
+
+// The getter, located lazily and never cached as a failure.
+//
+// A scan that comes up empty the first time is not proof that the string is absent: the image
+// may still be settling under the injected process. Caching that failure for the life of the
+// process was what left the first snapshot unprimed -- and the tweak rows late -- on a launch
+// where the scan lost the race. Scans back off instead, and keep looking occasionally after
+// the first few attempts.
+static const void *PLFindCachedDataModelGetter(void) {
+    static const void *getter = NULL;
+    static int scans = 0;
+    static CFAbsoluteTime nextScan = 0;
+
+    if (getter) return getter;
+    // A handful of attempts covers the settle window. The image bytes do not change afterwards,
+    // so continuing to scan for the life of the process would only cost main-thread time.
+    if (scans >= 5) return NULL;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (scans > 0 && now < nextScan) return NULL;
+
+    getter = PLScanForCachedDataModelGetter();
+    scans++;
+    nextScan = now + (scans < 3 ? 1.0 : 30.0);
+    if (!getter) {
+        PLRootLog(@"[prime] getter still not located (scan %d of 5)", scans);
+        if (scans >= 5) PLRootDegradeLog(@"snapshot getter never located");
+    }
     return getter;
 }
 
@@ -360,11 +424,12 @@ static const void *PLFindCachedDataModelGetter(void) {
 static void PLPrimeSnapshot(PLRootContext *ctx) {
     const void *getter = PLFindCachedDataModelGetter();
     if (!getter) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
+        static BOOL logged = NO;
+        if (!logged) {
+            logged = YES;
             PLRootLog(@"[prime] snapshot getter unavailable");
             PLRootDegradeLog(@"snapshot getter unavailable");
-        });
+        }
         return;
     }
     void *result[3] = { NULL, NULL, NULL };
@@ -464,43 +529,66 @@ static NSMutableDictionary<NSString *, NSDictionary *> *PLEntriesByTitle(void) {
 // the table there releases entry dictionaries a pane still being built is reading, and the
 // specifier machinery keeps a pointer to the freed memory. The set of installed tweaks does not
 // change while Settings runs, so reading it once is both correct and cheaper.
+//
+// An empty result is not cached: the directory can be unreadable for a moment during a cold
+// launch, and caching that answer for the process was what left an early observer believing there
+// was nothing to inject. Empty scans back off and are retried a few times before being accepted.
 static NSArray<NSString *> *PLTweakTitles(void) {
     static NSArray *titles;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *directory = PLPreferencesDirectory();
-        NSMutableArray<NSString *> *found = [NSMutableArray array];
-        // Recursive, like the specifier injection in Tweak.xm. An entry shipped inside a
-        // subdirectory is a localized one, and enumerating only the top level left those out of
-        // the list altogether.
-        for (NSString *item in [NSFileManager.defaultManager subpathsOfDirectoryAtPath:directory error:NULL]) {
-            if (![item.pathExtension isEqualToString:@"plist"]) continue;
-            NSString *path = [directory stringByAppendingPathComponent:item];
-            // Same shape PreferenceLoader itself reads, and the same two filters it applies, so
-            // the two agree both on what a tweak is and on which ones this firmware shows.
-            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
-            if (![plist isKindOfClass:NSDictionary.class]) continue;
-            if (![PSSpecifier environmentPassesPreferenceLoaderFilter:plist[@"filter"] ?: plist[PLFilterKey]]) continue;
+    static int emptyScans = 0;
+    static CFAbsoluteTime nextScan = 0;
+    static const int kPLMaxEmptyScans = 5;
 
-            NSDictionary *entry = plist[@"entry"];
-            if (![entry isKindOfClass:NSDictionary.class]) continue;
-            if (![PSSpecifier environmentPassesPreferenceLoaderFilter:entry[PLFilterKey]]) continue;
+    if (titles) return titles;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (emptyScans > 0 && now < nextScan) return nil;
+    if (emptyScans >= kPLMaxEmptyScans) {
+        // Five seconds of empty answers: the directory really is empty in this process.
+        titles = [@[] copy];
+        return titles;
+    }
 
-            NSString *label = entry[@"label"];
-            if (![label isKindOfClass:NSString.class] || !label.length) continue;
+    NSString *directory = PLPreferencesDirectory();
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    // Recursive, like the specifier injection in Tweak.xm. An entry shipped inside a
+    // subdirectory is a localized one, and enumerating only the top level left those out of
+    // the list altogether.
+    for (NSString *item in [NSFileManager.defaultManager subpathsOfDirectoryAtPath:directory error:NULL]) {
+        if (![item.pathExtension isEqualToString:@"plist"]) continue;
+        NSString *path = [directory stringByAppendingPathComponent:item];
+        // Same shape PreferenceLoader itself reads, and the same two filters it applies, so
+        // the two agree both on what a tweak is and on which ones this firmware shows.
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![plist isKindOfClass:NSDictionary.class]) continue;
+        if (![PSSpecifier environmentPassesPreferenceLoaderFilter:plist[@"filter"] ?: plist[PLFilterKey]]) continue;
 
-            [found addObject:label];
-            // The plist's own name is kept: libprefs takes it as the title argument when it
-            // turns an entry into specifiers, and a bundle without an explicit label falls back
-            // to it. Its directory is kept because libprefs wants that too, as the bundle the
-            // entry's strings come out of, and because the icon sits beside the plist.
-            PLEntriesByTitle()[label] = @{ @"entry": entry,
-                                          @"name": item.lastPathComponent.stringByDeletingPathExtension,
-                                          @"source": path.stringByDeletingLastPathComponent };
-        }
-        [found sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-        titles = [found copy];
-    });
+        NSDictionary *entry = plist[@"entry"];
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        if (![PSSpecifier environmentPassesPreferenceLoaderFilter:entry[PLFilterKey]]) continue;
+
+        NSString *label = entry[@"label"];
+        if (![label isKindOfClass:NSString.class] || !label.length) continue;
+
+        [found addObject:label];
+        // The plist's own name is kept: libprefs takes it as the title argument when it
+        // turns an entry into specifiers, and a bundle without an explicit label falls back
+        // to it. Its directory is kept because libprefs wants that too, as the bundle the
+        // entry's strings come out of, and because the icon sits beside the plist.
+        PLEntriesByTitle()[label] = @{ @"entry": entry,
+                                      @"name": item.lastPathComponent.stringByDeletingPathExtension,
+                                      @"source": path.stringByDeletingLastPathComponent };
+    }
+
+    if (found.count == 0) {
+        emptyScans++;
+        nextScan = now + 1.0;
+        PLRootLog(@"[inject] entry scan found nothing (scan %d of %d)", emptyScans, kPLMaxEmptyScans);
+        return nil;
+    }
+
+    [found sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    titles = [found copy];
+    PLRootLog(@"[inject] entry scan found %lu title(s)", (unsigned long)titles.count);
     return titles;
 }
 
@@ -857,6 +945,46 @@ static void PLSetItemIdentity(PLRootContext *ctx, void *item, NSString *key) {
     PLSwiftEnumInject(identifier, tag, ctx->itemIDMeta);
 }
 
+// Whether any row in the snapshot still carries this tweak's identity.
+//
+// The buffer address and section count are only a hint that a snapshot was handled: Apple frees
+// a snapshot buffer and allocates the next one at the same address, with the same number of
+// sections, and the rebuilt list contains none of the rows this tweak wrote. The hint is checked
+// against the list itself before it is trusted, so a reused buffer is injected into again instead
+// of reaching the screen without the entries.
+static BOOL PLSnapshotHasTweakRow(PLRootContext *ctx) {
+    if (!ctx->snapshot || ctx->itemID < 0 || !ctx->itemIDMeta) return NO;
+
+    uint32_t carrier = PLSwiftEnumTagNamed(ctx->itemIDMeta, kPLIdentifierCarrierCase);
+    if (carrier == UINT32_MAX) return NO;
+    size_t size = PLSwiftTypeSize(ctx->itemIDMeta);
+    if (size == 0 || size > 256) return NO;
+    size_t prefixLength = strlen(kPLIdentityPrefix);
+
+    for (NSInteger i = 0; i < ctx->sectionCount; i++) {
+        const void *section = PLSwiftArrayElement(ctx->snapshot, i, ctx->sectionStride);
+        if (!section) continue;
+        const void *items = (const uint8_t *)section + ctx->sectionItems;
+        NSInteger count = PLSwiftArrayCount(items);
+        for (NSInteger j = 0; j < count; j++) {
+            const void *item = PLSwiftArrayElement(items, j, ctx->itemStride);
+            if (!item) continue;
+
+            uint8_t copy[256];
+            memcpy(copy, (const uint8_t *)item + ctx->itemID, size);
+            if (PLSwiftEnumTag(copy, ctx->itemIDMeta) != carrier) continue;
+            // Projected on the copy, never on the model's own value: projecting strips the tag.
+            PLSwiftEnumProject(copy, ctx->itemIDMeta);
+            char *key = PLSwiftStringCopyUTF8(copy);
+            if (!key) continue;
+            BOOL ours = strncmp(key, kPLIdentityPrefix, prefixLength) == 0;
+            free(key);
+            if (ours) return YES;
+        }
+    }
+    return NO;
+}
+
 // --- placing the section ------------------------------------------------------------------
 
 // The name of the case a section's identifier holds, or NULL when it cannot be read.
@@ -1048,7 +1176,16 @@ BOOL PLRootListInjectTweakSection(void) {
     PLRootContext ctx;
     if (!PLResolve(&ctx)) { PLRootLog(@"[inject] model not reachable"); return NO; }
 
+    // The same snapshot can be offered again after the observer's bookkeeping was reset or the
+    // snapshot was moved. Writing the section a second time would put two copies in the list,
+    // so an already-injected snapshot is recorded as finished instead.
+    if (PLSnapshotHasTweakRow(&ctx)) {
+        PLRootLog(@"[inject] snapshot already carries the tweak rows; nothing to do");
+        return YES;
+    }
+
 #if DEBUG
+    CFAbsoluteTime injectStarted = CFAbsoluteTimeGetCurrent();
     PLRootLog(@"[inject] sections: count %td capacity %td",
               ctx.sectionCount, PLSwiftArrayCapacity(ctx.snapshot));
     for (NSInteger i = 0; i < ctx.sectionCount; i++) {
@@ -1162,6 +1299,9 @@ BOOL PLRootListInjectTweakSection(void) {
     *(NSInteger *)(storage + kPLArrayCountOffset) = ctx.sectionCount + 1;
     PLRootLog(@"[inject] section %td of %td holds %lu row(s)",
               index, capacity, (unsigned long)titles.count);
+#if DEBUG
+    PLRootLog(@"[inject] finished in %.1f ms", (CFAbsoluteTimeGetCurrent() - injectStarted) * 1000.0);
+#endif
     return YES;
 }
 
@@ -1202,21 +1342,42 @@ static UIView *PLFirstScrollView(UIView *view, int depth) {
     return nil;
 }
 
-UIScrollView *PLRootListRootScrollView(void) {
+// The window the Settings scene is drawing into. -isKeyWindow is asked first, and a scene that
+// is still connecting -- no window has become key yet -- falls back to the first window of a
+// foreground scene, which is what the deep link needs at launch.
+static UIWindow *PLKeyWindow(void) {
     UIWindow *key = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *window in ((UIWindowScene *)scene).windows) if (window.isKeyWindow) key = window;
     }
-    // The bottom of the navigation stack, not whatever pane is pushed on top of it.
-    UINavigationController *navigation = nil;
-    for (UIViewController *controller = key.rootViewController; controller; ) {
+    if (key) return key;
+
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        if (scene.activationState != UISceneActivationStateForegroundActive &&
+            scene.activationState != UISceneActivationStateForegroundInactive) continue;
+        UIWindow *window = ((UIWindowScene *)scene).windows.firstObject;
+        if (window) return window;
+    }
+    return nil;
+}
+
+// The navigation controller the root list was pushed onto: the bottom of the stack, not whatever
+// pane is on top of it.
+static UINavigationController *PLRootListNavigationController(void) {
+    UIViewController *controller = PLKeyWindow().rootViewController;
+    for (int depth = 0; controller && depth < 30; depth++) {
         if ([controller isKindOfClass:UINavigationController.class]) {
-            navigation = (UINavigationController *)controller;
-            break;
+            return (UINavigationController *)controller;
         }
         controller = controller.childViewControllers.firstObject;
     }
+    return nil;
+}
+
+UIScrollView *PLRootListRootScrollView(void) {
+    UINavigationController *navigation = PLRootListNavigationController();
     UIViewController *root = navigation.viewControllers.firstObject;
     return (UIScrollView *)PLFirstScrollView(root.viewIfLoaded, 0);
 }
@@ -1317,12 +1478,7 @@ static UISplitViewController *PLFindSplitViewController(UIViewController *contro
 static UIViewController *gPLSavedHost = nil;
 
 static UINavigationController *PLDetailColumn(void) {
-    UIWindow *key = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) if (window.isKeyWindow) key = window;
-    }
-    UISplitViewController *split = PLFindSplitViewController(key.rootViewController, 0);
+    UISplitViewController *split = PLFindSplitViewController(PLKeyWindow().rootViewController, 0);
     if (!split) return nil;
 
     // A collapsed split view has no detail column on screen: the sidebar's navigation stack is
@@ -1441,6 +1597,17 @@ static NSInteger gPLInjectedCount = -1;
 // later rebuild -- or the same buffer with a changed section count -- still gets a fresh attempt.
 static const void *gPLRetryInto = NULL;
 static NSInteger gPLRetryCount = -1;
+// When the last injection attempt against that snapshot failed. A snapshot without a template
+// section is retried on a later pass, not on every runloop turn.
+static CFAbsoluteTime gPLRetryAt = 0;
+
+#if DEBUG
+// The snapshot the stale-snapshot test recorded as injected without writing rows, and when it was
+// recorded. Holding that state for a moment makes the recovery observable on screen; the
+// detector itself is the real one and re-injects as soon as the hold ends.
+static const void *gPLFaultStaleStorage = NULL;
+static CFAbsoluteTime gPLFaultStaleAt = 0;
+#endif
 
 // The model and its snapshot appear a few run loop turns into launch, and an early snapshot may
 // lack a template section for a moment; only a failure that persists is worth reporting.
@@ -1456,9 +1623,19 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
 
     PLRootContext ctx;
     BOOL ready = PLResolve(&ctx);
-    if (!ready && ctx.snapshot && !*(const void *const *)ctx.snapshot) {
-        PLPrimeSnapshot(&ctx);
-        ready = PLResolve(&ctx);
+    if (!ready && ctx.snapshot) {
+        // An empty snapshot is as unusable as a missing one, and it is not only the null buffer
+        // that needs priming: Settings can publish a non-null snapshot before its providers have
+        // filled any sections, and waiting for a later rebuild left the list without the tweak
+        // rows for longer than the first frame. Priming is throttled so an empty list that is
+        // genuinely empty is not rebuilt on every runloop pass.
+        static CFAbsoluteTime lastPrime = 0;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - lastPrime >= 0.5) {
+            lastPrime = now;
+            PLPrimeSnapshot(&ctx);
+            ready = PLResolve(&ctx);
+        }
     }
     if (!ready) {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -1482,10 +1659,45 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
     // hook does not witness.
     PLRootListFillDetailColumn();
 
-    // Keeps almost every runloop turn to a couple of loads.
+    // Keeps almost every runloop turn to a couple of loads. The pair is a fast path, not proof:
+    // a rebuilt snapshot can reuse both the buffer address and the section count while carrying
+    // none of the rows written into the last one, so the rows are checked before skipping.
     const void *storage = *(const void *const *)ctx.snapshot;
-    if (!storage || (storage == gPLInjectedInto && ctx.sectionCount == gPLInjectedCount)) return;
-    if (storage == gPLRetryInto && ctx.sectionCount == gPLRetryCount) return;
+    if (!storage) return;
+    if (storage == gPLInjectedInto && ctx.sectionCount == gPLInjectedCount) {
+        // With no entries there is nothing the snapshot could be missing, and checking would
+        // rescan it on every pass. An entry list that fills in later is picked up below on the
+        // first pass that has one.
+        if (PLTweakTitles().count == 0) return;
+#if DEBUG
+        if (PLFaultPresent(@"pl_fault_stale") && storage == gPLFaultStaleStorage &&
+            CFAbsoluteTimeGetCurrent() - gPLFaultStaleAt < 2.0) {
+            return;
+        }
+#endif
+        if (PLSnapshotHasTweakRow(&ctx)) {
+            static const void *validatedStorage = NULL;
+            static NSInteger validatedCount = -1;
+            if (storage != validatedStorage || ctx.sectionCount != validatedCount) {
+                validatedStorage = storage;
+                validatedCount = ctx.sectionCount;
+                PLRootLog(@"[injector] fast path confirmed: snapshot %p still carries the tweak rows",
+                          storage);
+            }
+            return;
+        }
+        PLRootLog(@"[injector] snapshot %p reused with %td sections but the tweak rows are gone; re-injecting",
+                  storage, ctx.sectionCount);
+        PLRootListNote([NSString stringWithFormat:
+                        @"[injector] snapshot %p reused with %td sections but the tweak rows are gone; re-injecting",
+                        storage, ctx.sectionCount]);
+        gPLInjectedInto = NULL;
+        gPLInjectedCount = -1;
+    }
+    if (storage == gPLRetryInto && ctx.sectionCount == gPLRetryCount &&
+        CFAbsoluteTimeGetCurrent() - gPLRetryAt < 0.5) {
+        return;
+    }
 
     PLRootLog(@"[injector] new snapshot %p with %td sections", storage, ctx.sectionCount);
 #if DEBUG
@@ -1499,17 +1711,35 @@ static void PLInjectOnNewSnapshot(CFRunLoopObserverRef observer, CFRunLoopActivi
         PLRootListLogSectionIdentities(&ctx);
     }
 #endif
+#if DEBUG
+    if (PLFaultPresent(@"pl_fault_stale") && storage != gPLFaultStaleStorage) {
+        // Simulate the failure this detector exists for: record the snapshot as injected while
+        // writing none of the rows. The fast path above then sees the same buffer and section
+        // count on the next pass, holds that belief for two seconds, finds no tweak row, and
+        // re-injects through the normal recovery.
+        gPLFaultStaleStorage = storage;
+        gPLFaultStaleAt = CFAbsoluteTimeGetCurrent();
+        gPLInjectedInto = storage;
+        gPLInjectedCount = ctx.sectionCount;
+        PLRootLog(@"[fault] snapshot %p recorded as injected without rows (stale simulation)", storage);
+        PLRootListNote([NSString stringWithFormat:
+                        @"[fault] snapshot %p recorded as injected without rows (stale simulation)", storage]);
+        return;
+    }
+#endif
     if (!PLRootListInjectTweakSection()) {
         // Not ready yet: leave the snapshot unrecorded as injected and let a later rebuild retry.
         if (gPLInjectFailSince == 0) gPLInjectFailSince = CFAbsoluteTimeGetCurrent();
         gPLRetryInto = storage;
         gPLRetryCount = ctx.sectionCount;
+        gPLRetryAt = CFAbsoluteTimeGetCurrent();
         return;
     }
     gPLInjectFailSince = 0;
     gPLInjectFailLogged = NO;
     gPLRetryInto = NULL;
     gPLRetryCount = -1;
+    gPLRetryAt = 0;
 
     // Read back afterwards rather than remembered from before: when the array has to be grown, the
     // injection replaces this very pointer, and recording the old one would make the next turn
@@ -1545,6 +1775,13 @@ void PLRootListInstallInjector(void) {
     if (!observer) return;
     CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
     PLRootLog(@"[injector] installed");
+#if DEBUG
+    PLRootListNote([NSString stringWithFormat:@"[fault] probe degrade: access=%d open=%d; stale: access=%d open=%d",
+                    access("/var/mobile/tmp/pl_fault_degrade", F_OK) == 0,
+                    PLFaultPresent(@"pl_fault_degrade"),
+                    access("/var/mobile/tmp/pl_fault_stale", F_OK) == 0,
+                    PLFaultPresent(@"pl_fault_stale")]);
+#endif
 }
 
 // --- opening a row ------------------------------------------------------------------------
@@ -1782,6 +2019,116 @@ static uint8_t *PLSelectionField(PLRootContext *ctx) {
     Ivar ivar = listModel ? class_getInstanceVariable(listModel, "effectiveSelection") : NULL;
     if (!ivar || !ctx->model) return NULL;
     return (uint8_t *)(__bridge void *)ctx->model + ivar_getOffset(ivar);
+}
+
+// Writes one of the root list's rows into the model's selection. Unlike the re-assertion above,
+// this also replaces a real none: it is how a deep link opens a row that the user did not tap.
+//
+// A none holds no value to release, so only a live selection goes through its destroy witness.
+// The memset is what clears the Optional's discriminator; injecting the carrier tag afterwards
+// leaves the bytes reading back as .some of that identifier.
+static BOOL PLSelectTweakTitle(PLRootContext *ctx, NSString *title) {
+    uint8_t *selection = PLSelectionField(ctx);
+    if (!selection || !title.length) return NO;
+    size_t size = PLSwiftTypeSize(ctx->itemIDMeta);
+    uint32_t tag = PLSwiftEnumTagNamed(ctx->itemIDMeta, kPLIdentifierCarrierCase);
+    // The Optional's discriminator rides at byte 32; a type smaller than that has no room for it.
+    if (size <= 32 || tag == UINT32_MAX) return NO;
+
+    if (selection[32] != 0xff) PLSwiftValueDestroy(selection, ctx->itemIDMeta);
+    memset(selection, 0, size);
+    PLSwiftStringInitialize(PLIdentityKeyForTitle(title).UTF8String, selection);
+    PLSwiftEnumInject(selection, tag, ctx->itemIDMeta);
+    PLRootLog(@"[open] selection set to %@ (discriminator %u)", title, selection[32]);
+    return selection[32] != 0xff;
+}
+
+// Opens one of the root list's rows by the title it carries. Returns YES when the pane is on
+// screen, or already was.
+//
+// On a phone -- and any collapsed split view -- the pane is pushed onto the root list's own
+// navigation controller. On an expanded split view there is no push to substitute into: the
+// detail column is filled directly, which is also what PLRootListFillDetailColumn does on its own
+// once the selection names the row.
+//
+// The selection is written on both paths before the pane is shown, so the navigation corrections
+// that follow a rebuild -- and the detail column's own persistence -- keep naming this pane after
+// the push has returned.
+BOOL PLRootListOpenEntryTitled(NSString *title) {
+    if (!title.length) return NO;
+    if (!PLRootListHasEntryTitled(title)) {
+        PLRootLog(@"[deep-link] no entry titled %@ (row not injected yet?)", title);
+        return NO;
+    }
+
+    UIViewController *pane = PLRootListPaneForTitle(title);
+    if (!pane) return NO;
+
+    PLRootContext ctx;
+    if (!PLResolve(&ctx)) {
+        PLRootLog(@"[deep-link] root list model not ready");
+        return NO;
+    }
+
+    // Best effort for the push path, required for the detail column: without it the selection
+    // names nothing of ours and the column's next pass puts SwiftUI's host back.
+    if (!PLSelectTweakTitle(&ctx, title)) {
+        PLRootLog(@"[deep-link] could not write the selection for %@", title);
+    }
+
+    // An expanded split view owns the pane in its detail column, not in a pushed stack. If the
+    // column is not built yet -- a cold launch reaches here before the window is laid out -- the
+    // attempt is left to the caller's retry rather than pushing the pane onto the sidebar stack.
+    UIWindow *window = PLKeyWindow();
+    UISplitViewController *split = PLFindSplitViewController(window.rootViewController, 0);
+    // On a phone the split view is always collapsed in use, but during a cold launch it still
+    // reports itself expanded before the window is laid out. Taking the detail-column path then
+    // puts the pane in a column the user never navigates to and leaves the URL landing there.
+    // The idiom is what decides, not the launch-time collapsed flag.
+    BOOL phone = window.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+    PLRootLog(@"[deep-link] split %p collapsed %d phone %d", split, split.isCollapsed, phone);
+    if (!phone && split && !split.isCollapsed) {
+        UINavigationController *detail = PLDetailColumn();
+        if (!detail) {
+            PLRootLog(@"[deep-link] the detail column is not ready yet");
+            return NO;
+        }
+        if (detail.viewControllers.firstObject == pane) return YES;
+        PLRootListFillDetailColumn();
+        BOOL filled = detail.viewControllers.firstObject == pane;
+        PLRootLog(@"[deep-link] %@ the detail column with %@",
+                  filled ? @"filled" : @"could not fill", title);
+        return filled;
+    }
+
+    UINavigationController *navigation = PLRootListNavigationController();
+    if (!navigation) {
+        PLRootLog(@"[deep-link] no navigation controller yet");
+        return NO;
+    }
+#if DEBUG
+    {
+        NSMutableArray<NSString *> *stack = [NSMutableArray array];
+        for (UIViewController *controller in navigation.viewControllers) {
+            [stack addObject:[NSString stringWithFormat:@"%@/%p/\"%@\"",
+                              NSStringFromClass(controller.class), controller,
+                              controller.title ?: @""]];
+        }
+        PLRootLog(@"[deep-link] stack before opening %@: [%@]",
+                  title, [stack componentsJoinedByString:@" > "]);
+    }
+#endif
+    if ([navigation.viewControllers containsObject:pane]) {
+        PLRootLog(@"[deep-link] %@ was already on the stack of %lu",
+                  title, (unsigned long)navigation.viewControllers.count);
+        return YES;
+    }
+
+    [(PSViewController *)pane setRootController:(id)navigation];
+    [navigation pushViewController:pane animated:YES];
+    PLRootLog(@"[deep-link] pushed %@ onto a stack of %lu",
+              title, (unsigned long)navigation.viewControllers.count);
+    return YES;
 }
 
 // Reads the list's current selection and reports the tweak it names, or nil.

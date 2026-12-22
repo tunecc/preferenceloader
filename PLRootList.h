@@ -50,6 +50,16 @@ UIViewController *PLRootListPaneForTitle(NSString *title);
 // page it opens keeps the row's title.
 BOOL PLRootListHasEntryTitled(NSString *title);
 
+// Opens one of the root list's rows by the title it carries, the way a tap would: selects the row
+// and shows its pane, pushing it on a phone or filling the split view's detail column on an
+// expanded iPad. Returns YES when the pane is on screen, or already was; returns NO when the row
+// has not been injected yet, so a caller that arrived early can try again.
+//
+// Used by the `prefs:root=Tweaks` deep link. The URL is not one Settings resolves on its own --
+// Apple's `prefs:root=` names only system pages -- so the scene delegate catches it and opens the
+// entry here.
+BOOL PLRootListOpenEntryTitled(NSString *title);
+
 // Whether this is a pane the tweak built. Lets the navigation hooks tell Settings' own
 // housekeeping apart from the user leaving a pane.
 BOOL PLRootListIsFilledContainer(UIViewController *controller);
