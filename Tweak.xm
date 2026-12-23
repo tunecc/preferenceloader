@@ -1620,6 +1620,21 @@ static BOOL PLContextsCarrySystemPrefsURL(NSSet<UIOpenURLContext *> *contexts) {
 	return NO;
 }
 
+// The stack entry that shows our pane: the pane itself, or the SwiftUI host that carries it when
+// Settings pushed the destination for our row on its own (the warm path -- a host whose child is
+// the pane). Taking the pane off such a stack means taking the host that holds it.
+static UIViewController *PLPaneEntryOnStack(UINavigationController *navigation) {
+	NSArray<UIViewController *> *stack = navigation.viewControllers;
+	for (UIViewController *controller in stack.reverseObjectEnumerator) {
+		if (PLRootListIsFilledContainer(controller)) return controller;
+		if (!PLIsSwiftUIObject(controller)) continue;
+		for (UIViewController *child in controller.childViewControllers) {
+			if (PLRootListIsFilledContainer(child)) return controller;
+		}
+	}
+	return nil;
+}
+
 // A system prefs: URL arriving while one of our panes owns the stack.
 //
 // Settings opens a prefs: page by rebuilding SwiftUI's navigation path, and the path it builds
@@ -1631,28 +1646,30 @@ static BOOL PLContextsCarrySystemPrefsURL(NSSet<UIOpenURLContext *> *contexts) {
 // So the pane is taken off the stack and the selection cleared before the URL reaches Settings,
 // which then opens the page from the root list a fresh launch would have shown it. gPLPaneLeftAt
 // keeps a rebuild that still lists the pane from putting it back while the replacement settles.
-static void PLDismissPaneForSystemURL(void) {
+//
+// Returns YES when a pane (or the host carrying it) was taken off the stack.
+static BOOL PLDismissPaneForSystemURL(void) {
 	BOOL cleared = PLRootListClearSelection();
 	UINavigationController *navigation = PLRootListNavigationController();
 	if (!navigation) {
 		PLRootListNote(@"[deep-link] dismiss: no navigation controller");
-		return;
+		return NO;
 	}
 
-	UIViewController *pane = PLPaneOnStack(navigation);
+	UIViewController *entry = PLPaneEntryOnStack(navigation);
 	PLRootListNote([NSString stringWithFormat:
 	                @"[deep-link] dismiss: cleared %d nav %p (%@) stack %lu pane %p",
 	                cleared, navigation, NSStringFromClass(object_getClass(navigation)),
-	                (unsigned long)navigation.viewControllers.count, pane]);
-	if (!pane) return;
+	                (unsigned long)navigation.viewControllers.count, entry]);
+	if (!entry) return NO;
 
 	NSArray<UIViewController *> *stack = navigation.viewControllers;
-	if (![stack containsObject:pane]) return;
+	if (![stack containsObject:entry]) return NO;
 
 	gPLPaneLeftAt = CACurrentMediaTime();
 	NSMutableArray<UIViewController *> *kept = [NSMutableArray arrayWithCapacity:stack.count];
 	for (UIViewController *controller in stack) {
-		if (controller == pane) break;
+		if (controller == entry) break;
 		[kept addObject:controller];
 	}
 	PLRootListNote([NSString stringWithFormat:
@@ -1660,6 +1677,7 @@ static void PLDismissPaneForSystemURL(void) {
 	                cleared]);
 	(void)cleared;
 	[navigation setViewControllers:kept animated:NO];
+	return YES;
 }
 
 /* {{{ The scene delegate that actually receives the URL
@@ -1683,8 +1701,22 @@ static void PLSceneOpenURLContextsReplacement(id self, SEL _cmd, UIScene *scene,
 	}
 #endif
 	NSSet<UIOpenURLContext *> *forwarded = PLContextsWithoutTweakLinks(contexts);
-	if (PLContextsCarrySystemPrefsURL(forwarded)) PLDismissPaneForSystemURL();
-	if (gPLSceneOpenURLContexts) gPLSceneOpenURLContexts(self, _cmd, scene, forwarded);
+	BOOL dismissed = NO;
+	if (PLContextsCarrySystemPrefsURL(forwarded)) dismissed = PLDismissPaneForSystemURL();
+	if (dismissed) {
+		// Taking the pane off the stack changes it outside SwiftUI's own navigation path. The
+		// coordinator only learns about that from the next update, and a URL routed before it
+		// does is computed against the stack it still remembers -- the destination is built and
+		// then dropped, and the screen stays where it was. The URL is therefore handed over on
+		// the next turn, after the coordinator has seen the stack as it now is.
+		PLRootListNote(@"[deep-link] system URL: forwarding after the stack change settles");
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+		               dispatch_get_main_queue(), ^{
+			if (gPLSceneOpenURLContexts) gPLSceneOpenURLContexts(self, _cmd, scene, forwarded);
+		});
+	} else if (gPLSceneOpenURLContexts) {
+		gPLSceneOpenURLContexts(self, _cmd, scene, forwarded);
+	}
 	if (PLDeepLinkHandleContexts(contexts)) {
 		PLRootListNote(@"[deep-link] URL opened while the scene was running");
 	}
@@ -1733,7 +1765,7 @@ static BOOL PLAppDelegateOpenURLReplacement(id self, SEL _cmd, UIApplication *ap
 	PLRootListNote([NSString stringWithFormat:@"[deep-link] app delegate %@ received %@",
 	                NSStringFromClass(object_getClass(self)), url.absoluteString ?: @"(nil)"]);
 #endif
-	if (PLURLIsSystemPrefs(url)) PLDismissPaneForSystemURL();
+	if (PLURLIsSystemPrefs(url)) (void)PLDismissPaneForSystemURL();
 	BOOL result = gPLAppDelegateOpenURL
 		? gPLAppDelegateOpenURL(self, _cmd, application, url, options) : NO;
 	if (PLDeepLinkTitleForURL(url)) {

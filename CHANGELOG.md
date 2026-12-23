@@ -9,8 +9,7 @@ Detailed symptom / cause / fix notes and the verification matrix live in
 
 First public release since 2.3.3-14. It folds in the 2.3.3-15 and 2.3.3-16 development
 builds (entries below), which were not published on their own, and adds this changelog
-and an updated package description. The binaries are built from the same source as
-2.3.3-16.
+and an updated package description.
 
 What changed since 2.3.3-14:
 
@@ -20,6 +19,17 @@ What changed since 2.3.3-14:
 - Other system `prefs:` pages (for example `prefs:root=General`) open normally after a
   Tweaks deep link instead of stopping on a blank page.
 - Swift metadata lookups are cached for the life of the process.
+
+### Fixed
+
+- **A system `prefs:` page opened right after a Tweaks deep link stayed on the root list.**
+  The 2.3.3-16 dismissal took the pane off the stack and handed the URL to Settings in the
+  same run-loop turn, before SwiftUI's navigation coordinator had seen the changed stack;
+  the destination it built was dropped and the screen did not move. The URL is now handed
+  over on the next turn after the stack change, and the dismissal also recognises the
+  SwiftUI host that carries the pane when Settings pushed the destination for the row on
+  its own. `prefs:root=General` (and other system pages) now open after a Tweaks deep link
+  on a cold launch and while Settings is already running.
 
 ## 2.3.3-16 — 2026-12-23
 
