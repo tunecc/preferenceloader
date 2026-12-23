@@ -157,9 +157,10 @@ static NSSet<UIOpenURLContext *> *PLUnfilteredURLContexts(UISceneConnectionOptio
 #endif
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		// Normally already installed from %ctor. Kept here as a fallback for the case where the
-		// scene delegate class only becomes visible after load; PLRootListInstallInjector is
-		// idempotent.
+		// The injector is installed from %ctor, and this hook exists only when the class was
+		// already visible there, so this cannot be the first install. It gives an observer whose
+		// creation failed at load (CFRunLoopObserverCreate returns NULL under memory pressure)
+		// one retry on the first activation. PLRootListInstallInjector is idempotent.
 		PLRootListInstallInjector();
 	});
 }
@@ -171,6 +172,10 @@ static NSSet<UIOpenURLContext *> *PLUnfilteredURLContexts(UISceneConnectionOptio
 // A scene that is already running receives the URL here. Settings gets the original call first,
 // so any prefs: page it knows still opens the way it always did; only prefs:root=Tweaks is
 // followed by this tweak's own open.
+//
+// On iOS 18.4 (22E240) this class does not implement the method -- its superclass is NSObject --
+// so %ctor leaves the group uninitialised; the running SwiftUI.AppSceneDelegate subclass
+// implements it and is hooked at runtime instead; see PLHookSceneDelegateURL.
 %group DeepLinkOpen
 
 %hook _TtC11SettingsApp24SettingsAppSceneDelegate
@@ -440,7 +445,7 @@ static BOOL PLIsSwiftUIObject(id object) {
 	return [identifier hasPrefix:@"com.apple.SwiftUI"];
 }
 
-static void PLLearnFallbackChildren(UIViewController *host);
+static void PLLearnFallbackChildren(UIViewController *host, UIViewController *pane);
 static void PLDetachStaleFallbackChildren(UIViewController *host);
 
 // SwiftUI drives this stack through the UINavigationController delegate: its coordinator installs
@@ -495,7 +500,7 @@ static void PLDetachStaleFallbackChildren(UIViewController *host);
 			// and the page restored on the way back; the page is deliberately not taken out, because
 			// an emptied host cannot be recognised as the fallback's place in the rebuilds that
 			// follow (that is what dropped the page below on the way back).
-			PLLearnFallbackChildren(controller);
+			PLLearnFallbackChildren(controller, pane);
 			PLRootListNote([NSString stringWithFormat:@"[nav] substituting %@ %p (stack %lu)",
 			                NSStringFromClass(pane.class), pane,
 			                (unsigned long)self.viewControllers.count]);
@@ -671,10 +676,17 @@ static BOOL PLIsFallbackEntry(UIViewController *controller) {
 // is the fallback page by construction -- unless it is a page left over from an ordinary
 // destination pushed through the same host, which the legit set rules out. Nothing is taken out
 // here: the fallback has to stay recognisable in the rebuilds that follow the open and the back.
-static void PLLearnFallbackChildren(UIViewController *host) {
+//
+// A host SwiftUI reuses for this row can also carry the pane an earlier open left in it -- the
+// rebuilds that follow an open put the pane into the same kind of host. That pane is not the
+// fallback; learning its class would hide every pane of the class whenever one of our rows is
+// open, which is the blank root list seen after opening General from a session that had opened
+// Tweaks before.
+static void PLLearnFallbackChildren(UIViewController *host, UIViewController *pane) {
 	if (!host) return;
 	for (UIViewController *child in host.childViewControllers) {
 		if (PLIsSwiftUIObject(child)) continue;
+		if (pane && (child == pane || [child isKindOfClass:pane.class])) continue;
 		PLLearnFallbackClass(NSStringFromClass(child.class));
 	}
 }
@@ -965,11 +977,29 @@ static void PLRemoveFallbackSoon(UIViewController *controller) {
 static void PLFallbackAppeared(id self, SEL cmd, BOOL animated, PLAppearanceHook original) {
 	UIViewController *controller = (UIViewController *)self;
 	UINavigationController *navigation = controller.navigationController;
+	UIViewController *selected = PLRootListPaneForCurrentSelection();
+	UIViewController *onStack = navigation ? PLPaneOnStack(navigation) : nil;
+	// The appearance hooks are installed per class, and a class that was learnt from a host which
+	// still carried a pane for this row names a pane as well. The pane is never the fallback:
+	// hiding it leaves the root list alone on screen until the next rebuild, and the class stays
+	// wrong for every later open. An appearance by the pane itself is forwarded untouched, and the
+	// class is taken back out of the learnt set so hosts carrying it stop being treated as
+	// fallbacks.
+	if (controller == selected || controller == onStack) {
+		NSString *name = NSStringFromClass(controller.class);
+		if ([gPLFallbackChildClasses() containsObject:name]) {
+			[gPLFallbackChildClasses() removeObject:name];
+			PLRootListNote([NSString stringWithFormat:
+			                @"[nav] unlearnt fallback class %@: it is our pane", name]);
+		}
+		if (original) original(self, cmd, animated);
+		return;
+	}
 	// The selection is one way to know a row of ours is open; the stack is the other. SettingsNest
 	// opens the page through its own table, and a rebuild that follows a tap inside a pane leaves
 	// the selection naming something else entirely -- the pane on the stack still says the page is
 	// one of ours, and this fallback is only ever reached because a row of ours was selected.
-	if (PLRootListPaneForCurrentSelection() || (navigation && PLPaneOnStack(navigation))) {
+	if (selected || onStack) {
 		PLRememberFallbackInstance(controller);
 		controller.view.hidden = YES;
 		controller.view.alpha = 0.0;
@@ -1572,6 +1602,66 @@ static void PLHookConnectionOptionsURLContexts(void) {
 	PLRootListNote(@"[deep-link] connection options URL getters filtered");
 }
 
+// Whether the URL names one of Settings' own prefs: pages. The tweak's own URL is not one of
+// them: it is the only prefs: link this tweak claims, and everything else is Settings' to open.
+static BOOL PLURLIsSystemPrefs(NSURL *url) {
+	if (![url isKindOfClass:NSURL.class]) return NO;
+	if (PLDeepLinkTitleForURL(url)) return NO;
+	NSString *scheme = url.scheme.lowercaseString;
+	return [scheme isEqualToString:@"prefs"] || [scheme isEqualToString:@"app-prefs"];
+}
+
+// Whether the set carries a page Settings opens itself. The tweak's own URL has already been
+// taken out by PLContextsWithoutTweakLinks, so any prefs: link left here names an Apple page.
+static BOOL PLContextsCarrySystemPrefsURL(NSSet<UIOpenURLContext *> *contexts) {
+	for (UIOpenURLContext *context in contexts) {
+		if (PLURLIsSystemPrefs(context.URL)) return YES;
+	}
+	return NO;
+}
+
+// A system prefs: URL arriving while one of our panes owns the stack.
+//
+// Settings opens a prefs: page by rebuilding SwiftUI's navigation path, and the path it builds
+// comes from the root list's selection. While the selection names one of our rows, the rebuild
+// spends it on a destination Apple cannot resolve: with our pane on the stack the rebuild takes
+// the pane out first and the screen is left on a blank host -- a General link after a Tweaks
+// session ends on an empty page instead of Settings' own page.
+//
+// So the pane is taken off the stack and the selection cleared before the URL reaches Settings,
+// which then opens the page from the root list a fresh launch would have shown it. gPLPaneLeftAt
+// keeps a rebuild that still lists the pane from putting it back while the replacement settles.
+static void PLDismissPaneForSystemURL(void) {
+	BOOL cleared = PLRootListClearSelection();
+	UINavigationController *navigation = PLRootListNavigationController();
+	if (!navigation) {
+		PLRootListNote(@"[deep-link] dismiss: no navigation controller");
+		return;
+	}
+
+	UIViewController *pane = PLPaneOnStack(navigation);
+	PLRootListNote([NSString stringWithFormat:
+	                @"[deep-link] dismiss: cleared %d nav %p (%@) stack %lu pane %p",
+	                cleared, navigation, NSStringFromClass(object_getClass(navigation)),
+	                (unsigned long)navigation.viewControllers.count, pane]);
+	if (!pane) return;
+
+	NSArray<UIViewController *> *stack = navigation.viewControllers;
+	if (![stack containsObject:pane]) return;
+
+	gPLPaneLeftAt = CACurrentMediaTime();
+	NSMutableArray<UIViewController *> *kept = [NSMutableArray arrayWithCapacity:stack.count];
+	for (UIViewController *controller in stack) {
+		if (controller == pane) break;
+		[kept addObject:controller];
+	}
+	PLRootListNote([NSString stringWithFormat:
+	                @"[deep-link] system URL: taking the pane off the stack (selection cleared %d)",
+	                cleared]);
+	(void)cleared;
+	[navigation setViewControllers:kept animated:NO];
+}
+
 /* {{{ The scene delegate that actually receives the URL
    Settings' own scene delegate is the superclass in the scene's delegate chain on iOS 18:
    the running delegate is SwiftUI.AppSceneDelegate, which inherits -willConnectToSession:
@@ -1593,6 +1683,7 @@ static void PLSceneOpenURLContextsReplacement(id self, SEL _cmd, UIScene *scene,
 	}
 #endif
 	NSSet<UIOpenURLContext *> *forwarded = PLContextsWithoutTweakLinks(contexts);
+	if (PLContextsCarrySystemPrefsURL(forwarded)) PLDismissPaneForSystemURL();
 	if (gPLSceneOpenURLContexts) gPLSceneOpenURLContexts(self, _cmd, scene, forwarded);
 	if (PLDeepLinkHandleContexts(contexts)) {
 		PLRootListNote(@"[deep-link] URL opened while the scene was running");
@@ -1642,6 +1733,7 @@ static BOOL PLAppDelegateOpenURLReplacement(id self, SEL _cmd, UIApplication *ap
 	PLRootListNote([NSString stringWithFormat:@"[deep-link] app delegate %@ received %@",
 	                NSStringFromClass(object_getClass(self)), url.absoluteString ?: @"(nil)"]);
 #endif
+	if (PLURLIsSystemPrefs(url)) PLDismissPaneForSystemURL();
 	BOOL result = gPLAppDelegateOpenURL
 		? gPLAppDelegateOpenURL(self, _cmd, application, url, options) : NO;
 	if (PLDeepLinkTitleForURL(url)) {
@@ -1928,6 +2020,61 @@ static void PLDumpNavigationStackOverrides(void) {
 	PLRootListNote([NSString stringWithFormat:@"[navdump] %lu NavigationStackHostingController class(es), %lu named NavigationStack, %d scanned",
 	                (unsigned long)matched, (unsigned long)named, count]);
 }
+
+// The stack can change without any of the public entry points firing: SwiftUI rewrites it
+// through private selectors when it reconciles a path it can no longer resolve. They are listed
+// here, and the private replacement used by Settings' navigation controller is wrapped for the
+// trace, so a stack that changes without a public call can still be followed.
+static void PLDumpNavigationPrivates(void);
+
+typedef void (*PLPrivateStackRewriteIMP)(id, SEL, NSArray<UIViewController *> *, BOOL);
+static PLPrivateStackRewriteIMP gPLPrivateStackRewrite;
+
+static void PLPrivateStackRewrite(id self, SEL cmd, NSArray<UIViewController *> *controllers, BOOL animated) {
+	NSMutableArray<NSString *> *names = [NSMutableArray array];
+	for (UIViewController *controller in controllers) {
+		[names addObject:PLDescribeControllerTree(controller)];
+	}
+	PLRootListNote([NSString stringWithFormat:@"[nav] %@ animated %d -> [%@]",
+	                NSStringFromSelector(cmd), animated, [names componentsJoinedByString:@" > "]]);
+	if (gPLPrivateStackRewrite) gPLPrivateStackRewrite(self, cmd, controllers, animated);
+}
+
+static void PLDumpNavigationPrivates(void) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSMutableArray<NSString *> *classes = [NSMutableArray arrayWithObject:@"UINavigationController"];
+		for (NSString *name in @[@"SwiftUI.UIKitNavigationController",
+		                         @"_TtC7SwiftUI25UIKitNavigationController"]) {
+			if (NSClassFromString(name)) [classes addObject:name];
+		}
+		for (NSString *name in classes) {
+			Class cls = NSClassFromString(name);
+			if (!cls) continue;
+			unsigned int count = 0;
+			Method *methods = class_copyMethodList(cls, &count);
+			NSMutableArray<NSString *> *names = [NSMutableArray array];
+			for (unsigned int i = 0; methods && i < count; i++) {
+				const char *selector = sel_getName(method_getName(methods[i]));
+				if (!strstr(selector, "iewControllers") && !strstr(selector, "op")) continue;
+				[names addObject:@(selector)];
+			}
+			if (methods) free(methods);
+			PLRootListNote([NSString stringWithFormat:@"[navsel] %@: [%@]", name,
+			                [names componentsJoinedByString:@", "]]);
+		}
+		SEL privateRewrite = NSSelectorFromString(@"_setViewControllers:animated:");
+		Class nav = [UINavigationController class];
+		if (privateRewrite && class_getInstanceMethod(nav, privateRewrite)) {
+			gPLPrivateStackRewrite = NULL;
+			MSHookMessageEx(nav, privateRewrite, (IMP)PLPrivateStackRewrite,
+			                (IMP *)&gPLPrivateStackRewrite);
+			PLRootListNote(@"[navsel] _setViewControllers:animated: wrapped");
+		} else {
+			PLRootListNote(@"[navsel] _setViewControllers:animated: absent");
+		}
+	});
+}
 #endif
 
 %ctor {
@@ -1940,6 +2087,7 @@ static void PLDumpNavigationStackOverrides(void) {
 		BOOL probeOK = [@"probe\n" writeToFile:probePath atomically:NO
 		                              encoding:NSUTF8StringEncoding error:&probeError];
 		PLLog(@"[note] note file %@ (write %d, error %@)", probePath, probeOK, probeError);
+		PLLog(@"[probe] build marker navsel-19 present");
 	}
 #endif
 
@@ -1987,8 +2135,8 @@ static void PLDumpNavigationStackOverrides(void) {
 		}
 #if DEBUG
 		PLRootListNote([NSString stringWithFormat:
-		                @"[deep-link] scene delegate: openURLContexts %d (hooked %d), willConnect %d (hooked %d)",
-		                hasOpenURLContexts, hasOpenURLContexts, hasWillConnect, hasWillConnect]);
+		                @"[deep-link] scene delegate: openURLContexts %d, willConnect %d",
+		                hasOpenURLContexts, hasWillConnect]);
 #endif
 		PLReopenRefusalWindowOnForeground();
 		// Install at load rather than waiting for sceneDidBecomeActive: the first root-list
@@ -2007,6 +2155,7 @@ static void PLDumpNavigationStackOverrides(void) {
 			                             (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
 			               dispatch_get_main_queue(), ^{
 				PLDumpNavigationStackOverrides();
+				PLDumpNavigationPrivates();
 			});
 		}
 		for (NSNumber *delay in @[@1.5, @6.0]) {

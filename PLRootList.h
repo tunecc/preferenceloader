@@ -91,6 +91,16 @@ BOOL PLRootListShouldRefuseScroll(UIScrollView *scroll);
 // The root list's scroll view, or nil. Exposed for the navigation trace.
 UIScrollView *PLRootListRootScrollView(void);
 
+// The navigation controller the root list was pushed onto, or nil.
+UINavigationController *PLRootListNavigationController(void);
+
+// Clears the root list's selection back to none. Returns YES when a selection was cleared.
+//
+// Used when a system prefs: URL arrives while one of our rows is selected: Settings opens the page
+// by rebuilding SwiftUI's navigation path, and a path built from our row -- an identifier Apple
+// cannot resolve -- leaves the page the URL asked for on the floor.
+BOOL PLRootListClearSelection(void);
+
 // Records that the app has just returned to the foreground.
 //
 // Settings rewrites its selection on the way back in. On an expanded split view that would

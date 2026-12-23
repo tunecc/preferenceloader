@@ -33,6 +33,8 @@
 #import <ptrauth.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <pthread.h>
+#import <substrate.h>
 #import <unistd.h>
 
 #define DEBUG_TAG "PreferenceLoader"
@@ -76,10 +78,19 @@ static void PLRootLog(NSString *fmt, ...) {
 #if DEBUG
 // Debug-build switches for the two failure paths that cannot be reached on a healthy device.
 // The presence of the file is the switch, so a test can arm and disarm it with scp; nothing
-// here is compiled into a release build. Preferences' sandbox grants writes under /var/mobile/tmp
-// but refused access()/stat on the same path on this jailbreak, so the check opens the file
-// instead -- the same grant that lets the note file be appended there.
+// here is compiled into a release build. Preferences' sandbox on this jailbreak grants writes
+// under /var/mobile/tmp but refuses reads there, so the marker is also looked for in the entry
+// directory: the process reads that directory on every launch, which makes it a reliable place
+// for a test switch.
 static BOOL PLFaultPresent(NSString *name) {
+    NSString *marker = [jbroot(@"/Library/PreferenceLoader/Preferences")
+                        stringByAppendingPathComponent:name];
+    FILE *markerFp = fopen(marker.fileSystemRepresentation, "r");
+    if (markerFp) {
+        fclose(markerFp);
+        return YES;
+    }
+
     NSString *path = [@"/var/mobile/tmp" stringByAppendingPathComponent:name];
     FILE *fp = fopen(path.fileSystemRepresentation, "r");
     if (!fp) return NO;
@@ -275,6 +286,74 @@ static void PLReleaseSwiftArray(void *array) {
     if (releaseFn) releaseFn(array);
 }
 
+static void PLRetainSwiftObject(void *object) {
+    if (!object) return;
+    static void (*retainFn)(void *);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        retainFn = (void (*)(void *))dlsym(RTLD_DEFAULT, "swift_bridgeObjectRetain");
+    });
+    if (retainFn) retainFn(object);
+}
+
+// Replacement for the model's cachedDataModel getter, installed once the getter is located.
+//
+// Swift passes self in x20 and returns the three-object snapshot cache in x0/x1/x2; C cannot
+// express either half of that ABI, so the wrapper is assembly, like PLCallSwiftGetter above. The
+// original is reached through MSHookFunction's trampoline. A missing trampoline means the hook
+// was never installed (MSHookFunction failed), so the entry below is a defensive dead path.
+void *gPLSnapshotGetterOriginal = NULL;
+
+// MSHookFunction hands back the trampoline as a code pointer. On arm64e that pointer carries the
+// function-pointer signature, so an indirect branch has to authenticate it the way a C call
+// through a function pointer does; a raw `blr` branches to the signed bits and faults.
+#if defined(__arm64e__) && __has_feature(ptrauth_calls)
+#define PL_CALL_TRAMPOLINE_X16 "  mov x17, #0\n  blraa x16, x17\n"
+#else
+#define PL_CALL_TRAMPOLINE_X16 "  blr x16\n"
+#endif
+
+extern void PLSnapshotGetterHook(void);
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".globl _PLSnapshotGetterHook\n"
+    "_PLSnapshotGetterHook:\n"
+    "  stp x29, x30, [sp, #-0x60]!\n"
+    "  mov x29, sp\n"
+    "  stp x19, x20, [sp, #0x10]\n"
+    "  stp x21, x22, [sp, #0x20]\n"
+    "  stp x23, x24, [sp, #0x30]\n"
+    "  mov x24, x20\n"
+    "  adrp x16, _gPLSnapshotGetterOriginal@PAGE\n"
+    "  ldr x16, [x16, _gPLSnapshotGetterOriginal@PAGEOFF]\n"
+    "  cbz x16, 1f\n"
+    PL_CALL_TRAMPOLINE_X16
+    "  mov x21, x0\n"
+    "  mov x22, x1\n"
+    "  mov x23, x2\n"
+    "  stp x21, x22, [sp, #0x40]\n"
+    "  str x23, [sp, #0x50]\n"
+    "  mov x0, x24\n"
+    "  add x1, sp, #0x40\n"
+    "  bl _PLSnapshotGetterHookBody\n"
+    "  ldp x0, x1, [sp, #0x40]\n"
+    "  ldr x2, [sp, #0x50]\n"
+    "  b 2f\n"
+    "1:\n"
+    "  mov x0, #0\n"
+    "  mov x1, #0\n"
+    "  mov x2, #0\n"
+    "2:\n"
+    "  ldp x19, x20, [sp, #0x10]\n"
+    "  ldp x21, x22, [sp, #0x20]\n"
+    "  ldp x23, x24, [sp, #0x30]\n"
+    "  ldp x29, x30, [sp], #0x60\n"
+    "  ret\n"
+);
+
+static void PLInstallSnapshotGetterHook(const void *getter, void *model);
+
 // The getter at the start of the snapshot cache builds the first snapshot lazily, inside the
 // SwiftUI evaluation that reads the model. A runloop observer runs before that evaluation and
 // cannot see the snapshot yet, so it has to ask for the snapshot itself. The getter is a local
@@ -432,6 +511,9 @@ static void PLPrimeSnapshot(PLRootContext *ctx) {
         }
         return;
     }
+    // Installed here, before the getter is first called: the next rebuild happens inside it, and
+    // the hook has to be in place before that call rather than after.
+    PLInstallSnapshotGetterHook(getter, (__bridge void *)ctx->model);
     void *result[3] = { NULL, NULL, NULL };
     PLCallSwiftGetter((__bridge void *)ctx->model, (void *)getter, result);
     PLReleaseSwiftArray(result[0]);
@@ -1364,8 +1446,45 @@ static UIWindow *PLKeyWindow(void) {
 }
 
 // The navigation controller the root list was pushed onto: the bottom of the stack, not whatever
-// pane is on top of it.
-static UINavigationController *PLRootListNavigationController(void) {
+// pane is on top of it. Exposed so the deep-link handling can take a pane off the stack before a
+// system URL is opened. See PLRootList.h.
+//
+// The first navigation controller found from the window is not the answer on iOS 18.4: the split
+// view carries three navigation controllers as children, a phone shows one column, and the stack
+// lives in the one whose view is in the window -- the first child's stack stays empty. Returning
+// that empty one put the deep link's pane on a navigation controller nothing displays, and every
+// rebuild that followed had to mount the pane again into the visible one. The visible column with
+// a stack is looked for instead, over every window; the plain walk stays as the fallback for a
+// launch that has not laid its views out yet.
+static UINavigationController *PLFindNavigationIn(UIViewController *controller, int depth,
+                                                  BOOL requireStack) {
+    if (!controller || depth > 30) return nil;
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        UINavigationController *navigation = (UINavigationController *)controller;
+        UIView *view = navigation.viewIfLoaded;
+        if (view && view.window && (!requireStack || navigation.viewControllers.count > 0)) {
+            return navigation;
+        }
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        UINavigationController *found = PLFindNavigationIn(child, depth + 1, requireStack);
+        if (found) return found;
+    }
+    return nil;
+}
+
+UINavigationController *PLRootListNavigationController(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                UINavigationController *found =
+                    PLFindNavigationIn(window.rootViewController, 0, pass == 0);
+                if (found) return found;
+            }
+        }
+    }
+
     UIViewController *controller = PLKeyWindow().rootViewController;
     for (int depth = 0; controller && depth < 30; depth++) {
         if ([controller isKindOfClass:UINavigationController.class]) {
@@ -1608,6 +1727,75 @@ static CFAbsoluteTime gPLRetryAt = 0;
 static const void *gPLFaultStaleStorage = NULL;
 static CFAbsoluteTime gPLFaultStaleAt = 0;
 #endif
+
+// --- injecting on the model's own rebuild path --------------------------------------------
+
+// Settings invalidates the model's cached snapshot whenever one of its providers reports in, and
+// the getter rebuilds it inside SwiftUI's evaluation. The runloop observer only runs at pass
+// boundaries, so it sees a rebuilt array after the frame that first painted it was committed --
+// the tweak section is missing from that frame and comes back a pass later, which is the flicker
+// seen on cold launches.
+//
+// The hook writes the section between the rebuild and the getter's return, so the evaluation
+// that asked for the rebuilt snapshot already reads the injected array. The observer stays: it
+// covers readers that do not go through this getter and any build where the hook cannot be put
+// in place.
+static void *gPLSnapshotGetterModel = NULL;
+static BOOL gPLInSnapshotGetterHook = NO;
+
+void PLSnapshotGetterHookBody(void *model, void **triple) {
+    if (!model || model != gPLSnapshotGetterModel || !triple) return;
+    if (gPLInSnapshotGetterHook || !pthread_main_np()) return;
+    // Before the entry scan has found anything there is no section to write; the observer's
+    // priming pass keeps retrying, and a getter call on every evaluation must not rescan for
+    // rows that cannot be there yet.
+    if (PLTweakTitles().count == 0) return;
+
+    const void *array = triple[0];
+    if (!array) return;
+    // An ordinary evaluation returns the array the last injection went into.
+    if (array == gPLInjectedInto && PLSwiftArrayCount(&array) == gPLInjectedCount) return;
+
+    PLRootLog(@"[prime] snapshot %p reached evaluation without the tweak rows; injecting in the getter",
+              array);
+    gPLInSnapshotGetterHook = YES;
+    BOOL injected = PLRootListInjectTweakSection();
+    gPLInSnapshotGetterHook = NO;
+
+    // The injection grows the array into a new buffer when the model's has no spare slot, and
+    // writes that buffer into the model. The getter's own return value would then still be
+    // Apple's old array, so the caller is handed whatever the model holds now, with the
+    // reference the getter would have transferred. The observer's record is updated in the same
+    // read-back so the next evaluation takes its fast path instead of scanning the rows again.
+    PLRootContext current;
+    if (PLResolve(&current)) {
+        void *now = *(void **)current.snapshot;
+        if (now && now != triple[0]) {
+            PLRetainSwiftObject(now);
+            PLReleaseSwiftArray(triple[0]);
+            triple[0] = now;
+        }
+        if (injected && now) {
+            gPLInjectedInto = now;
+            gPLInjectedCount = PLSwiftArrayCount(current.snapshot);
+        }
+    }
+}
+
+// One attempt per process. If the hook cannot be placed, the observer remains the only path and
+// behaviour is what earlier builds had.
+static void PLInstallSnapshotGetterHook(const void *getter, void *model) {
+    static BOOL attempted = NO;
+    if (attempted || !getter) return;
+    attempted = YES;
+    gPLSnapshotGetterModel = model;
+    MSHookFunction((void *)getter, (void *)&PLSnapshotGetterHook, &gPLSnapshotGetterOriginal);
+    if (gPLSnapshotGetterOriginal) {
+        PLRootLog(@"[prime] snapshot getter hook installed");
+    } else {
+        PLRootLog(@"[prime] snapshot getter hook unavailable; observer only");
+    }
+}
 
 // The model and its snapshot appear a few run loop turns into launch, and an early snapshot may
 // lack a template section for a moment; only a failure that persists is worth reporting.
@@ -2043,6 +2231,26 @@ static BOOL PLSelectTweakTitle(PLRootContext *ctx, NSString *title) {
     return selection[32] != 0xff;
 }
 
+// Clears the selection back to none. See PLRootList.h.
+//
+// The value being removed is a live identifier that may own a String, so it goes through its own
+// destroy witness; the memset is what clears the Optional, and 0xff in the discriminator byte is
+// what makes the bytes read back as .none.
+BOOL PLRootListClearSelection(void) {
+    PLRootContext ctx;
+    if (!PLResolve(&ctx)) return NO;
+    uint8_t *selection = PLSelectionField(&ctx);
+    size_t size = PLSwiftTypeSize(ctx.itemIDMeta);
+    if (!selection || size <= 32) return NO;
+    if (selection[32] == 0xff) return NO;
+
+    PLSwiftValueDestroy(selection, ctx.itemIDMeta);
+    memset(selection, 0, size);
+    selection[32] = 0xff;
+    PLRootLog(@"[open] selection cleared: a system URL is being opened");
+    return YES;
+}
+
 // Opens one of the root list's rows by the title it carries. Returns YES when the pane is on
 // screen, or already was.
 //
@@ -2114,8 +2322,9 @@ BOOL PLRootListOpenEntryTitled(NSString *title) {
                               NSStringFromClass(controller.class), controller,
                               controller.title ?: @""]];
         }
-        PLRootLog(@"[deep-link] stack before opening %@: [%@]",
-                  title, [stack componentsJoinedByString:@" > "]);
+        PLRootLog(@"[deep-link] stack before opening %@ on %p (%@): [%@]",
+                  title, navigation, NSStringFromClass(object_getClass(navigation)),
+                  [stack componentsJoinedByString:@" > "]);
     }
 #endif
     if ([navigation.viewControllers containsObject:pane]) {

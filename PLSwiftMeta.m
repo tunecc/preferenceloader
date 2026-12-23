@@ -1,6 +1,8 @@
 #import "PLSwiftMeta.h"
 #import <dlfcn.h>
 #import <ptrauth.h>
+#import <stdlib.h>
+#import <string.h>
 
 // On arm64e the pointers inside Swift metadata are signed: the value witness table and the
 // nominal type descriptor with the data key, the individual witnesses with the function key.
@@ -116,14 +118,51 @@ static const void *PLValueWitnesses(const void *metadata) {
     return PL_STRIP_DATA(((const void *const *)metadata)[-1]);
 }
 
+// Resolving a mangled name demangles it and walks the loaded images. Both root-list observers ask
+// for the same handful of names on every runloop pass, and the metadata behind a name never
+// changes for the life of the process, so resolved pairs are memoized. Names are copied because
+// the table outlives any caller's buffer; the table is bounded, so the copies are too. A failed
+// lookup is deliberately not cached: an image that is still loading can start resolving later.
+enum { kPLTypeCacheCapacity = 32 };
+
+typedef struct {
+    char *name;
+    const void *metadata;
+} PLTypeCacheEntry;
+
+static PLTypeCacheEntry gPLTypeCache[kPLTypeCacheCapacity];
+static size_t gPLTypeCacheNext;
+
+static const void *PLTypeCacheLookup(const char *mangledName) {
+    for (size_t i = 0; i < kPLTypeCacheCapacity; i++) {
+        if (gPLTypeCache[i].name && strcmp(gPLTypeCache[i].name, mangledName) == 0) {
+            return gPLTypeCache[i].metadata;
+        }
+    }
+    return NULL;
+}
+
+static void PLTypeCacheStore(const char *mangledName, const void *metadata) {
+    PLTypeCacheEntry *entry = &gPLTypeCache[gPLTypeCacheNext++ % kPLTypeCacheCapacity];
+    free(entry->name);
+    entry->name = strdup(mangledName);
+    entry->metadata = entry->name ? metadata : NULL;
+}
+
 const void *PLSwiftTypeByMangledName(const char *mangledName) {
+    if (!mangledName) return NULL;
+    const void *cached = PLTypeCacheLookup(mangledName);
+    if (cached) return cached;
+
     static PLTypeByNameFn fn;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         fn = (PLTypeByNameFn)dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
     });
-    if (!fn || !mangledName) return NULL;
-    return fn(mangledName, strlen(mangledName), NULL, NULL);
+    if (!fn) return NULL;
+    const void *metadata = fn(mangledName, strlen(mangledName), NULL, NULL);
+    if (metadata) PLTypeCacheStore(mangledName, metadata);
+    return metadata;
 }
 
 size_t PLSwiftTypeSize(const void *metadata) {
