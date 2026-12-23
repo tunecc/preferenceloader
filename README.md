@@ -20,7 +20,8 @@ build used on the maintainer's device.
 ### 2.3.3-17 — Tweaks deep links, a stable first frame and the static hook audit
 
 Commits: *Re-inject reused root snapshots and open the Tweaks list from prefs:root=Tweaks*
-(`53b422a`), *Keep system prefs URLs working after Tweaks deep links* (`57b802c`). The
+(`53b422a`), *Keep system prefs URLs working after Tweaks deep links* (`57b802c`), *Open
+system prefs pages after a Tweaks deep link in every stack state* (`0064c9e`). The
 complete version history is in [CHANGELOG.md](CHANGELOG.md).
 
 **Symptom.** After a cold launch of Settings the 「Tweaks」 row could appear and then vanish
@@ -48,18 +49,24 @@ row, took the pane out and left a blank host.
   controller tree and prefers a navigation controller whose view is in a window and whose
   stack is non-empty. New `PLRootListClearSelection()` clears the root-list selection.
 - `Tweak.xm`: before forwarding a non-tweak `prefs:` / `app-prefs:` URL to Settings,
-  `PLDismissPaneForSystemURL()` clears the selection, takes the pane off the visible stack and
-  sets `gPLPaneLeftAt`; `PLLearnFallbackChildren` no longer learns the pane's class as a
-  fallback class (that hid every pane of the class after a Tweaks session). DEBUG-only fault
-  injectors (`pl_fault_degrade`, `pl_fault_stale`) and in-sandbox logging cover the degrade and
+  `PLDismissPaneForSystemURL()` clears the selection, takes the pane off the visible stack
+  (`PLPaneEntryOnStack` also finds the SwiftUI host that carries the pane when Settings pushed
+  the destination for the row itself) and sets `gPLPaneLeftAt`; when it took something off the
+  stack, the scene hook hands the URL over on the next turn (`dispatch_after` 0.1 s) so
+  SwiftUI's coordinator has seen the changed stack before the page is routed.
+  `PLLearnFallbackChildren` no longer learns the pane's class as a fallback class (that hid
+  every pane of the class after a Tweaks session). DEBUG-only fault injectors
+  (`pl_fault_degrade`, `pl_fault_stale`) and in-sandbox logging cover the degrade and
   snapshot-reuse paths.
 - `PLSwiftMeta.m`: `PLSwiftTypeByMangledName` caches successful lookups (32 entries; failed
   lookups are not cached).
 
-**Verified on** iOS 18.4, iPhone SE2, roothide, release 2.3.3-16 (same source as 2.3.3-17):
-20/20 cold launches show 「Tweaks」 on the first sampled frame, below the account card and
-above the connectivity group; `prefs:root=Tweaks` opens the Tweaks list 10/10 times, cold and
-while Settings is running, and `prefs:root=General` right after renders the General page; the
+**Verified on** iOS 18.4, iPhone SE2, roothide, release 2.3.3-17: the 「Tweaks」 row is on the
+root list after every cold launch (10/10 sampled; the same injection code scored 20/20
+first-frame samples in 2.3.3-16), below the account card and above the connectivity group;
+`prefs:root=Tweaks` opens the Tweaks list 10/10 times from the root list, cold and while
+Settings is running; `prefs:root=General` right after a Tweaks deep link renders the General
+page, on a cold launch and while Settings is running (also with `prefs:root=Bluetooth`); the
 snapshot-reuse, degrade and uninstall paths behave as before. `FINALPACKAGE=1` builds contain
 none of the debug logging.
 
