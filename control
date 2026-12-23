@@ -1,23 +1,26 @@
 Package: com.tune.preferenceloader
 Name: PreferenceLoader
-Version: 2.3.3-16
+Version: 2.3.3-17
 Architecture: iphoneos-arm
 Description: Adds tweak panels to the iOS 18 Settings app
  A MobileSubstrate-based loader that lets jailbreak tweaks add their own
  entries to Settings. Drop-in replacement for the original
  PreferenceLoader; existing tweaks and SettingsNest work unchanged.
  .
- This build (tunecc fork 2.3.3-16) fixes iOS 18 Settings root list and
+ This build (tunecc fork 2.3.3-17) fixes iOS 18 Settings root list and
  navigation:
  .
  * Shows the tweak section on the Settings root list's first frame and
-   keeps it visible across scroll, back and refresh.
- * Re-injects when a rebuilt root list reuses the same snapshot buffer
-   without the tweak rows, and keeps retrying the snapshot getter and the
-   entry scan instead of caching an early failure for the whole launch.
+   keeps it visible across scroll, back and refresh, including when
+   Settings rebuilds the root list right after a cold launch.
+ * Injects into the root-list snapshot getter itself and re-injects when
+   a rebuilt root list reuses the same snapshot buffer without the tweak
+   rows, instead of caching an early failure for the whole launch.
  * Opens the Tweaks list directly from prefs:root=Tweaks, on a cold launch
    and while Settings is already running, for MCP open_url, Shortcuts and
    uiopen.
+ * Keeps other system prefs: pages (for example prefs:root=General)
+   working after a Tweaks deep link instead of stopping on a blank page.
  * Keeps an open tweak page, including deeper pages inside a panel, when
    a Bluetooth headphone connects or disconnects instead of jumping back
    to the Settings root list.

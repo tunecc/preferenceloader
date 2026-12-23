@@ -9,13 +9,59 @@ build used on the maintainer's device.
 | | |
 |---|---|
 | Package | `com.tune.preferenceloader` (provides `preferenceloader`) |
-| Version | `2.3.3-14` (upstream 2.3.3 + the fixes below) |
+| Version | `2.3.3-17` (upstream 2.3.3 + the fixes below; see [CHANGELOG.md](CHANGELOG.md)) |
 | Schemes | rootless, roothide, rootful |
 | License | LGPL-3.0 (see `LICENSE`) |
 
 ---
 
 ## What this fork adds
+
+### 2.3.3-17 — Tweaks deep links, a stable first frame and the static hook audit
+
+Commits: *Re-inject reused root snapshots and open the Tweaks list from prefs:root=Tweaks*
+(`53b422a`), *Keep system prefs URLs working after Tweaks deep links* (`57b802c`). The
+complete version history is in [CHANGELOG.md](CHANGELOG.md).
+
+**Symptom.** After a cold launch of Settings the 「Tweaks」 row could appear and then vanish
+for a moment before coming back: Settings rebuilds the root-list snapshot two to six times in
+the first seconds after launch. Separately, after opening `prefs:root=Tweaks` a few times,
+opening a system page such as `prefs:root=General` stopped on a black page with only the
+back button.
+
+**Cause.** The run-loop observer re-injected on the next pass, 11–72 ms after the rebuild, so
+SwiftUI could read the rebuilt snapshot before the observer ran; the snapshot getter is only
+the first builder, and later invalidations write `_cachedDataModel` without going through it.
+For the system URL, the iOS 18.4 root is a `SwiftUI.UIKitSplitViewController` carrying three
+`SwiftUI.UIKitNavigationController`s, only one of which holds the visible stack;
+`PLRootListNavigationController()` walked `childViewControllers.firstObject` and returned an
+empty, hidden controller, so the deep-linked pane was pushed onto a stack nothing displays.
+Settings then rebuilt its navigation path from the root-list selection, which still named our
+row, took the pane out and left a blank host.
+
+**Fix.**
+
+- `PLRootList.m`: hook the `_cachedDataModel` getter with `MSHookFunction` (the arm64e
+  trampoline is called with `blraa`) and complete any snapshot that arrives without the tweak
+  rows before returning it, updating `gPLInjectedInto` / `gPLInjectedCount`; the run-loop
+  observer stays as the fallback. `PLRootListNavigationController()` scans every window's
+  controller tree and prefers a navigation controller whose view is in a window and whose
+  stack is non-empty. New `PLRootListClearSelection()` clears the root-list selection.
+- `Tweak.xm`: before forwarding a non-tweak `prefs:` / `app-prefs:` URL to Settings,
+  `PLDismissPaneForSystemURL()` clears the selection, takes the pane off the visible stack and
+  sets `gPLPaneLeftAt`; `PLLearnFallbackChildren` no longer learns the pane's class as a
+  fallback class (that hid every pane of the class after a Tweaks session). DEBUG-only fault
+  injectors (`pl_fault_degrade`, `pl_fault_stale`) and in-sandbox logging cover the degrade and
+  snapshot-reuse paths.
+- `PLSwiftMeta.m`: `PLSwiftTypeByMangledName` caches successful lookups (32 entries; failed
+  lookups are not cached).
+
+**Verified on** iOS 18.4, iPhone SE2, roothide, release 2.3.3-16 (same source as 2.3.3-17):
+20/20 cold launches show 「Tweaks」 on the first sampled frame, below the account card and
+above the connectivity group; `prefs:root=Tweaks` opens the Tweaks list 10/10 times, cold and
+while Settings is running, and `prefs:root=General` right after renders the General page; the
+snapshot-reuse, degrade and uninstall paths behave as before. `FINALPACKAGE=1` builds contain
+none of the debug logging.
 
 ### 2.3.3-14 — show the tweak section on the Settings root list's first frame
 
